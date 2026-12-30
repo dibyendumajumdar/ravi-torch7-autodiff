@@ -1,0 +1,15 @@
+autodiff
+Copyright 2026 Dibyendu Majumdar
+
+This product includes software derived from torch-autograd
+(https://github.com/twitter/torch-autograd), licensed under the Apache License,
+Version 2.0:
+
+    Copyright 2015 Twitter, Inc.
+
+The following files contain code taken from torch-autograd and modified:
+
+    rules.lua   from src/gradfuns.lua (the gradient rules)
+    util.lua    from src/gradfuns.lua and src/util.lua (helpers of the rules)
+
+What was changed is described at the top of each of these files.
