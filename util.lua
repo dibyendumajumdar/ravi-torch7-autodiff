@@ -5,11 +5,64 @@ Parts of this file are derived from torch-autograd (src/gradfuns.lua and src/uti
 Copyright 2015 Twitter, Inc., licensed under the Apache License, Version 2.0.
 Changes: the references to autograd's code generation and tape (Value, DirectNode) are
 removed, so every function works on plain tensors and numbers; unbroadcast is rewritten
-on top of sumToSize; the in-place variants are dropped.
+on top of sumToSize; the in-place variants are dropped; the element-wise helpers broadcast.
 ]]
 local util = {}
 
 local isTensor = torch.isTensor
+
+-- x seen with the sizes in `size` (a table, with at least as many dimensions as x): new
+-- dimensions are added in front and dimensions of size 1 are stretched. No data is copied:
+-- the result shares the storage of x, with stride 0 in the stretched dimensions, as
+-- expand does.
+local function expandTo(x, size)
+   local nd = #size
+   local off = nd - x:dim()
+   local xstride = x:stride()
+   local sizes = torch.LongStorage(nd)
+   local strides = torch.LongStorage(nd)
+   for i = 1, nd do
+      local j = i - off
+      sizes[i] = size[i]
+      if j < 1 or (x:size(j) == 1 and size[i] ~= 1) then
+         strides[i] = 0
+      else
+         strides[i] = xstride[j]
+      end
+   end
+   return x.new(x:storage(), x:storageOffset(), sizes, strides)
+end
+
+--[[ Brings two tensors to a common shape by the rule of NumPy and PyTorch: the shapes are
+compared from the last dimension backwards; two sizes fit if they are equal or one of them
+is 1; a missing dimension counts as 1. Returns the two tensors, expanded where needed
+(without copying). Anything that is not a pair of tensors is returned as it is. ]]
+function util.broadcast(a, b)
+   if not (isTensor(a) and isTensor(b)) or a:isSameSizeAs(b) then
+      return a, b
+   end
+   local da, db = a:dim(), b:dim()
+   if da == 0 or db == 0 then
+      return a, b
+   end
+   local nd = math.max(da, db)
+   local size = {}
+   for i = 1, nd do
+      local ia, ib = i - (nd - da), i - (nd - db)
+      local sa = ia >= 1 and a:size(ia) or 1
+      local sb = ib >= 1 and b:size(ib) or 1
+      if sa == sb or sb == 1 then
+         size[i] = sa
+      elseif sa == 1 then
+         size[i] = sb
+      else
+         error('autodiff: tensors of size ' .. table.concat(a:size():totable(), 'x') .. ' and ' ..
+               table.concat(b:size():totable(), 'x') .. ' cannot be broadcast to a common size', 0)
+      end
+   end
+   return expandTo(a, size), expandTo(b, size)
+end
+local broadcast = util.broadcast
 
 -- Sums g so that it gets the given size (a table of numbers). This is the gradient of
 -- expanding a tensor of that size to the size of g: dimensions that were added in front
@@ -56,6 +109,7 @@ end
 
 function util.elemwiseMul(a, b)
    if isTensor(a) and isTensor(b) then
+      a, b = broadcast(a, b)
       return torch.cmul(a, b)
    else
       return a * b
@@ -64,6 +118,7 @@ end
 
 function util.elemwiseDiv(a, b)
    if isTensor(a) and isTensor(b) then
+      a, b = broadcast(a, b)
       return torch.cdiv(a, b)
    elseif isTensor(b) then
       return torch.cdiv(b.new(b:size()):fill(a), b)
@@ -75,6 +130,7 @@ end
 -- a to the power b, element by element, for tensors and numbers
 function util.elemwisePow(a, b)
    if isTensor(a) and isTensor(b) then
+      a, b = broadcast(a, b)
       return torch.cpow(a, b)
    elseif isTensor(a) or isTensor(b) then
       return torch.pow(a, b)
@@ -94,6 +150,7 @@ end
 
 -- v where a equals b, 0 elsewhere
 function util.setNotEqual(a, b, v)
+   a, b = broadcast(a, b)
    local mask = torch.eq(a, b)
    return torch.cmul(v, mask:typeAs(v))
 end

@@ -59,6 +59,72 @@ autodiff.torch = setmetatable({}, {
    end
 })
 
+--[[ Makes the functions of the global torch table accept Variables: torch.sum(x),
+torch.cat({a, b}, 1). Without it they do not, and x:sum() or autodiff.torch.sum(x) is
+to be used.
+
+It replaces every function of the torch table that is also a tensor function by one that
+looks at its arguments and passes the call on: to autodiff if there is a Variable among
+them, otherwise to the original. So every call of these functions in the whole program,
+also from other packages, costs one more function call and a look at the arguments.
+autodiff.uninstallGlobal() puts the original functions back. ]]
+local notWrapped = { type = true, typename = true, isTensor = true, isStorage = true }
+
+function autodiff.installGlobal()
+   local originals = Variable.originals
+   if next(originals) ~= nil then
+      return
+   end
+   local rules = require 'autodiff.rules'
+   local isVariable = Variable.isVariable
+   local tensorFunctions = torch.getmetatable('torch.DoubleTensor')
+   local names = {}
+   for name, f in pairs(torch) do
+      if type(name) == 'string' and type(f) == 'function' and not notWrapped[name] and
+         (rules.grad[name] or rules.nograd[name] or rules.query[name] or type(tensorFunctions[name]) == 'function') then
+         names[#names + 1] = name
+      end
+   end
+   for _, name in ipairs(names) do
+      local original = torch[name]
+      originals[name] = original
+      local forVariables = Variable.wrapTorch(name)
+      torch[name] = function(...)
+         for i = 1, select('#', ...) do
+            local a = select(i, ...)
+            if type(a) == 'table' then
+               local mt = getmetatable(a)
+               if mt == Variable then
+                  return forVariables(...)
+               elseif mt == nil then
+                  -- a list, as in cat{a, b}
+                  for j = 1, #a do
+                     if isVariable(a[j]) then
+                        return forVariables(...)
+                     end
+                  end
+               end
+            end
+         end
+         return original(...)
+      end
+   end
+end
+
+function autodiff.uninstallGlobal()
+   local originals = Variable.originals
+   for name, f in pairs(originals) do
+      torch[name] = f
+   end
+   for name in pairs(originals) do
+      originals[name] = nil
+   end
+end
+
+function autodiff.isGlobalInstalled()
+   return next(Variable.originals) ~= nil
+end
+
 autodiff.gradcheck = require 'autodiff.gradcheck'
 
 -- Runs the tests of the package.

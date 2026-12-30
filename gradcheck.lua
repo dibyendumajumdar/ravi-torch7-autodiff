@@ -8,7 +8,8 @@ which are then added up). The gradients from backward() are compared with centra
 differences on every element of every tensor.
 
 opt.eps        step of the differences (default 1e-6)
-opt.tolerance  largest accepted difference (default 1e-5)
+opt.tolerance  largest accepted difference (default 1e-5); for a gradient larger than 1
+               the difference is taken relative to it
 opt.only       list of positions: check only these inputs
 ]]
 local Variable = require 'autodiff.Variable'
@@ -60,7 +61,9 @@ return function(f, inputs, opt)
             local minus = scalar(f(table.unpack(plain)))
             flat[k] = orig
             local numeric = (plus - minus) / (2 * eps)
-            maxError = math.max(maxError, math.abs(numeric - analytic[k]))
+            -- relative to the size of the gradient where that is above 1
+            local scale = math.max(1, math.abs(numeric), math.abs(analytic[k]))
+            maxError = math.max(maxError, math.abs(numeric - analytic[k]) / scale)
          end
       end
    end

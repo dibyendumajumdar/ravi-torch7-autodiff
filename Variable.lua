@@ -24,6 +24,18 @@ local state = {
    seq = 0,               -- counter: gives each recorded result its place in the order
 }
 Variable.state = state
+
+-- the functions of the torch table that autodiff.installGlobal has replaced, by name
+local originals = {}
+Variable.originals = originals
+
+-- functions that change their tensor and have no out-of-place meaning
+local inPlace = {}
+for _, name in ipairs{ 'zero', 'fill', 'copy', 'resize', 'resizeAs', 'set', 'apply', 'map', 'map2',
+                       'indexFill', 'indexCopy', 'indexAdd', 'maskedCopy', 'scatter', 'scatterAdd',
+                       'uniform', 'normal', 'bernoulli', 'random', 'cauchy', 'logNormal', 'exponential', 'geometric' } do
+   inPlace[name] = true
+end
 Variable.methods = methods
 
 -- placed in gradFn when the graph has been freed by backward()
@@ -102,12 +114,21 @@ local function apply(name, fn, kind, rule, ...)
       end
    end
 
+   if rule and rule ~= true and rule.prepare then
+      rule.prepare(values, n)
+   end
+
    if kind == 'query' then
       return fn(table.unpack(values, 1, n))
    end
 
    tracked = tracked and state.recording
    if tracked and kind == 'other' then
+      if inPlace[name] then
+         error("autodiff: '" .. name .. "' changes its tensor in place, which is not possible for a Variable " ..
+               "that requires a gradient. Call it inside autodiff.noGrad (for example to initialise or " ..
+               "update a parameter), or on x.data.", 3)
+      end
       error("autodiff: '" .. name .. "' has no gradient rule and was called with a Variable that requires " ..
             "a gradient. If no gradient is wanted, call it inside autodiff.noGrad or on x:detach().", 3)
    end
@@ -131,7 +152,7 @@ Variable.apply = apply
 
 -- The plain function behind a name: torch[name], or the tensor method of that name.
 local function plainFunction(name)
-   local fn = torch[name]
+   local fn = originals[name] or torch[name]
    if type(fn) == 'function' then
       return fn
    end
@@ -148,9 +169,9 @@ local function kindOf(name)
    if rules.grad[name] then
       return 'grad', rules.grad[name]
    elseif rules.nograd[name] then
-      return 'nograd'
+      return 'nograd', rules.nograd[name]
    elseif rules.query[name] then
-      return 'query'
+      return 'query', rules.query[name]
    end
    return 'other'
 end
@@ -166,14 +187,14 @@ local function wrapTorch(name)
          if isTensor(x) and type(x[name]) == 'function' then
             return x[name](x, ...)
          end
-         local f = torch[name]
+         local f = originals[name] or torch[name]
          if type(f) ~= 'function' then
             error("autodiff: there is no torch function '" .. name .. "'", 3)
          end
          return f(x, ...)
       end
    else
-      fn = (rule and rule.fn) or plainFunction(name)
+      fn = (type(rule) == 'table' and rule.fn) or plainFunction(name)
    end
    return function(...)
       return apply(name, fn, kind, rule, ...)
@@ -246,8 +267,27 @@ function Variable.__newindex(self, k, v)
       return
    end
    if state.recording and (self.requiresGrad or (isVariable(v) and v.requiresGrad)) then
-      error('autodiff: x[k] = v is not supported for a Variable that requires a gradient. ' ..
-            'Change x.data inside autodiff.noGrad, or build the result with cat, narrow and maskedFill.', 2)
+      --[[ The assignment is recorded: self becomes the result of the function set(old, k, v),
+      where `old` takes over the previous value and history of self. Results computed from
+      self before the assignment still name self as their argument; the engine finds the
+      value they used through gradFn.replaced. ]]
+      if rawget(self, 'gradFn') == nil and self.requiresGrad then
+         error('autodiff: x[k] = v on a leaf Variable that requires a gradient. Its value would no longer ' ..
+               'be the one the gradient is computed for. Change it inside autodiff.noGrad, or assign ' ..
+               'into a copy: local y = x:clone(); y[k] = v', 2)
+      end
+      if not isTensor(self.data) then
+         error('autodiff: x[k] = v needs a Variable that holds a tensor', 2)
+      end
+      local old = new(self.data, self.requiresGrad)
+      rawset(old, 'gradFn', rawget(self, 'gradFn'))
+      local out = apply('assignment []', rules.set.fn, 'grad', rules.set, old, k, v)
+      rawset(self, 'data', out.data)
+      rawset(self, 'requiresGrad', true)
+      local gf = rawget(out, 'gradFn')
+      gf.replaced = old
+      rawset(self, 'gradFn', gf)
+      return
    end
    self.data[unwrap(k)] = unwrap(v)
 end

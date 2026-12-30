@@ -26,6 +26,21 @@ local function accumulate(pending, v, update)
    end
 end
 
+--[[ The Variable that a result with sequence number seq used as its argument a. Normally a
+itself. After x[k] = v the Variable x stands for the new value and has a later sequence
+number; the value used before is in gradFn.replaced. ]]
+local function resolve(a, seq)
+   local gf = rawget(a, 'gradFn')
+   while gf and gf ~= FREED and gf.seq > seq do
+      a = gf.replaced
+      if a == nil then
+         error('autodiff: internal error: an argument is newer than its result')
+      end
+      gf = rawget(a, 'gradFn')
+   end
+   return a
+end
+
 local function tableHasVariable(t)
    if type(t) ~= 'table' or isVariable(t) or isTensor(t) then
       return false
@@ -91,10 +106,14 @@ function engine.backward(root, gradOutput, opt)
          for i = 1, gf.n do
             local a = gf.args[i]
             if isVariable(a) then
+               a = resolve(a, gf.seq)
                if a.requiresGrad then stack[#stack + 1] = a end
             elseif tableHasVariable(a) then
                for j = 1, #a do
-                  if isVariable(a[j]) and a[j].requiresGrad then stack[#stack + 1] = a[j] end
+                  if isVariable(a[j]) then
+                     local e = resolve(a[j], gf.seq)
+                     if e.requiresGrad then stack[#stack + 1] = e end
+                  end
                end
             end
          end
@@ -122,6 +141,7 @@ function engine.backward(root, gradOutput, opt)
          for i = 1, gf.n do
             local a = gf.args[i]
             if isVariable(a) then
+               a = resolve(a, gf.seq)
                if a.requiresGrad then
                   local r = rule[i]
                   if r == nil then
@@ -136,8 +156,9 @@ function engine.backward(root, gradOutput, opt)
                end
                local updates = r(g, node.data, table.unpack(gf.values, 1, gf.n))
                for j = 1, #a do
-                  if isVariable(a[j]) and a[j].requiresGrad then
-                     give(a[j], updates[j])
+                  if isVariable(a[j]) then
+                     local e = resolve(a[j], gf.seq)
+                     if e.requiresGrad then give(e, updates[j]) end
                   end
                end
             end

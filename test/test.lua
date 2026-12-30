@@ -380,8 +380,8 @@ function tests.inPlaceAndMissingRules()
    tester:eq(x.data, before, 'add does not change its argument')
    tester:assert(y.data ~= x.data, 'add gives a new tensor')
    -- no rule: an error for a Variable that requires a gradient
-   tester:assertErrorPattern(function() x:zero() end, 'no gradient rule', 'zero on a tracked Variable')
-   tester:assertErrorPattern(function() x:fill(1) end, 'no gradient rule', 'fill on a tracked Variable')
+   tester:assertErrorPattern(function() x:zero() end, 'in place', 'zero on a tracked Variable')
+   tester:assertErrorPattern(function() x:fill(1) end, 'in place', 'fill on a tracked Variable')
    tester:assertErrorPattern(function() x:cumsum() end, 'no gradient rule', 'a function without a rule')
    tester:assertErrorPattern(function() return T.cumsum(x) end, 'no gradient rule', 'the same through autodiff.torch')
    tester:eq(x.data, before, 'the data is unchanged after the errors')
@@ -394,13 +394,6 @@ function tests.inPlaceAndMissingRules()
    tester:eq(p:cumsum().data, torch.Tensor{ 4, 8, 12 }, 'a function without a rule on a plain Variable')
    tester:eq(x:detach():cumsum().data, torch.Tensor{ 2, 4, 6 }, 'and on a detached one')
 
-   -- x[k] = v
-   tester:assertErrorPattern(function() x[1] = 5 end, 'not supported', 'assignment to a tracked Variable')
-   tester:assertErrorPattern(function() p[1] = x[1] end, 'not supported', 'assignment of a tracked value')
-   p[2] = 7
-   tester:eq(p.data, torch.Tensor{ 4, 7, 4 }, 'assignment to a plain Variable')
-   ad.noGrad(function() x[3] = ad.variable(9) end)
-   tester:eq(x.data, torch.Tensor{ 2, 2, 9 }, 'assignment inside noGrad')
 
    -- an unknown name
    tester:assert(x.noSuchThing == nil, 'an unknown field is nil')
@@ -461,6 +454,240 @@ function tests.smallNetwork()
       local d = w2 * h - Y
       return d:cmul(d):mean()
    end, { W1.data, b1.data, W2.data })
+end
+
+----------------------------------------------------------------------
+-- Broadcasting
+----------------------------------------------------------------------
+
+function tests.broadcastValues()
+   local a, b = torch.randn(3, 4), torch.randn(4)
+   local be = b:view(1, 4):expand(3, 4)
+   tester:eq((V(a) + V(b)).data, a + be, 'matrix + vector', 1e-12)
+   tester:eq((V(b) - V(a)).data, be - a, 'vector - matrix', 1e-12)
+   tester:eq((V(a) / V(b)).data, torch.cdiv(a, be), 'matrix / vector', 1e-12)
+   tester:eq(V(a):cmul(V(b)).data, torch.cmul(a, be), 'cmul', 1e-12)
+   tester:eq(V(a):cmax(V(b)).data, torch.cmax(a, be), 'cmax', 1e-12)
+   tester:eq(V(a):gt(V(b)).data, torch.gt(a, be), 'gt')
+   tester:eq(V(a):eq(b).data, torch.eq(a, be), 'eq with a plain tensor')
+   -- both sides are stretched
+   local c, r = torch.randn(3, 1), torch.randn(1, 4)
+   local s = V(c) + V(r)
+   tester:eq(s:size():totable(), { 3, 4 }, 'column + row: size')
+   tester:eq(s.data, c:expand(3, 4) + r:expand(3, 4), 'column + row', 1e-12)
+   -- more dimensions
+   local t3, m = torch.randn(2, 3, 4), torch.randn(3, 1)
+   tester:eq(V(t3):cmul(V(m)).data, torch.cmul(t3, m:view(1, 3, 1):expand(2, 3, 4)), 'three dimensions', 1e-12)
+   -- equal sizes are untouched, and a non contiguous argument works
+   tester:eq((V(a:t()) + V(torch.ones(3))).data, a:t() + 1, 'non contiguous', 1e-12)
+   -- sizes that do not fit
+   tester:assertErrorPattern(function() return V(a) + V(torch.randn(3)) end, 'cannot be broadcast', 'sizes that do not fit')
+   tester:assertErrorPattern(function() return V(a):cmul(V(torch.randn(2, 4))) end, 'cannot be broadcast', 'sizes that do not fit, cmul')
+   -- the arguments are not changed
+   tester:eq(b:size():totable(), { 4 }, 'the argument keeps its size')
+end
+
+function tests.broadcastGradients()
+   local a, v, c, r = torch.randn(3, 4), torch.randn(4), torch.randn(3, 1), torch.randn(1, 4)
+   local p, q = pos(3, 4), pos(4)
+   check('+', function(x, y) local s = x + y return s:cmul(s):sum() end, { a, v })
+   check('+ reversed', function(x, y) local s = y + x return s:cmul(s):sum() end, { a, v })
+   check('-', function(x, y) local s = x - y return s:cmul(s):sum() end, { a, c })
+   check('- reversed', function(x, y) local s = y - x return s:cmul(s):sum() end, { a, c })
+   check('/', function(x, y) return (x / y):sum() end, { a, q })
+   check('/ reversed', function(x, y) return (y / x):sum() end, { p, v })
+   check('^', function(x, y) return (x ^ y):sum() end, { p, q })
+   check('column + row', function(x, y) local s = x + y return s:cmul(s):sum() end, { c, r })
+   check('add', function(x, y) local s = x:add(y) return s:cmul(s):sum() end, { a, v })
+   check('add with factor', function(x, y) local s = x:add(2.5, y) return s:cmul(s):sum() end, { a, v })
+   check('add with factor, same size', function(x, y) local s = T.add(x, -0.5, y) return s:cmul(s):sum() end, { a, torch.randn(3, 4) })
+   check('csub', function(x, y) local s = x:csub(y) return s:cmul(s):sum() end, { a, r })
+   check('sub', function(x, y) local s = T.sub(x, y) return s:cmul(s):sum() end, { a, torch.randn(3, 4) })
+   check('sub number', function(x) local s = x:sub(1.5) return s:cmul(s):sum() end, { a })
+   check('neg', function(x) return x:neg():cmul(x):sum() end, { a })
+   check('cmul', function(x, y) return x:cmul(y):cmul(x):sum() end, { a, c })
+   check('cmul column row', function(x, y) local s = x:cmul(y) return s:cmul(s):sum() end, { c, r })
+   check('cdiv', function(x, y) return x:cdiv(y):sum() end, { a, q })
+   check('cpow', function(x, y) return x:cpow(y):sum() end, { p, q })
+   check('pow', function(x, y) return x:pow(y):sum() end, { p, pos(3, 1) })
+   check('cmax', function(x, y) local s = x:cmax(y) return s:cmul(s):sum() end, { a, v })
+   check('cmin', function(x, y) local s = x:cmin(y) return s:cmul(s):sum() end, { a, c })
+   check('three dimensions', function(x, y) local s = x:cmul(y) + y return s:cmul(s):sum() end, { torch.randn(2, 3, 4), torch.randn(3, 1) })
+   check('bias', function(w, bias) local s = w * V(torch.randn(4, 5), false) + bias return s:cmul(s):sum() end, { a, torch.randn(3, 1) })
+end
+
+----------------------------------------------------------------------
+-- Negative dimension numbers
+----------------------------------------------------------------------
+
+function tests.negativeDimensions()
+   local t = torch.randn(2, 3, 4)
+   local x = V(t)
+   tester:eq(x:sum(-1).data, t:sum(3), 'sum', 1e-12)
+   tester:eq(x:mean(-2).data, t:mean(2), 'mean', 1e-12)
+   tester:eq(x:max(-1).data, (t:max(3)), 'max', 1e-12)
+   tester:eq(x:min(-3).data, (t:min(1)), 'min', 1e-12)
+   tester:eq(x:select(-1, 2).data, t:select(3, 2), 'select', 1e-12)
+   tester:eq(x:select(-1, -1).data, t:select(3, 4), 'select with a negative index', 1e-12)
+   tester:eq(x:select(1, -2).data, t:select(1, 1), 'negative index only', 1e-12)
+   tester:eq(x:narrow(-2, 2, 2).data, t:narrow(2, 2, 2), 'narrow', 1e-12)
+   tester:eq(x:transpose(-1, -2).data, t:transpose(3, 2), 'transpose', 1e-12)
+   tester:eq(x:index(-1, torch.LongTensor{ 4, 1 }).data, t:index(3, torch.LongTensor{ 4, 1 }), 'index', 1e-12)
+   local gi = torch.LongTensor(2, 3, 1):fill(2)
+   tester:eq(x:gather(-1, gi).data, t:gather(3, gi), 'gather', 1e-12)
+   tester:eq(T.cat({ x, x }, -1):size():totable(), { 2, 3, 8 }, 'cat of a table')
+   tester:eq(T.cat({ x, x }, -3):size():totable(), { 4, 3, 4 }, 'cat of a table, first dimension')
+   tester:eq(T.cat(x, x, -2):size():totable(), { 2, 6, 4 }, 'cat of two')
+   tester:eq(x:size(-1), 4, 'size')
+   tester:eq(x:size(-3), 2, 'size of the first dimension')
+   tester:eq(V(torch.randn(2, 1, 1)):squeeze(-1):size():totable(), { 2, 1 }, 'squeeze')
+
+   local w = torch.randn(2, 3, 4)
+   check('sum', function(a) local s = a:sum(-1) return s:cmul(s):sum() end, { w })
+   check('mean', function(a) local s = a:mean(-2) return s:cmul(s):sum() end, { w })
+   check('max', function(a) local s = a:max(-1) return s:cmul(s):sum() end, { w })
+   check('select', function(a) local s = a:select(-1, -1) return s:cmul(s):sum() end, { w })
+   check('narrow', function(a) local s = a:narrow(-1, 2, 2) return s:cmul(s):sum() end, { w })
+   check('transpose', function(a) return a:transpose(-1, -3):cmul(V(torch.randn(4, 3, 2), false)):sum() end, { w })
+   check('index', function(a) local s = a:index(-2, torch.LongTensor{ 3, 3, 1 }) return s:cmul(s):sum() end, { w })
+   check('gather', function(a) local s = a:gather(-1, gi) return s:cmul(s):sum() end, { w })
+   check('cat table', function(a, b) return T.cat({ a, b }, -1):cmul(V(torch.randn(2, 3, 6), false)):sum() end, { w, torch.randn(2, 3, 2) })
+   check('cat two', function(a, b) return T.cat(a, b, -2):cmul(V(torch.randn(2, 5, 4), false)):sum() end, { w, torch.randn(2, 2, 4) })
+end
+
+----------------------------------------------------------------------
+-- x[k] = v
+----------------------------------------------------------------------
+
+function tests.assignment()
+   -- a result built from pieces
+   check('pieces', function(a, b)
+      local out = T.zeros(2, 3)
+      out[1] = a
+      out[2] = b:cmul(b)
+      return out:cmul(out):sum()
+   end, { torch.randn(3), torch.randn(3) })
+   -- a value that is used, then changed, then used again
+   check('used before and after', function(a)
+      local h = a:mul(2)
+      local y = h:exp()
+      h[2] = 5
+      local z = h:cmul(h)
+      h[{ { 1, 2 } }] = y[{ { 3, 4 } }]
+      return (y:cmul(z) + h):sum()
+   end, { torch.randn(4) })
+   check('element of a matrix', function(a, s)
+      local h = a:clone()
+      h[{ 2, 3 }] = s:sum()
+      return h:cmul(h):sum()
+   end, { torch.randn(3, 4), torch.randn(2) })
+   check('a range gets a tensor', function(a, b)
+      local h = a + 0
+      h[{ {}, { 2, 3 } }] = b
+      return h:cmul(h):cmul(V(torch.randn(3, 4), false)):sum()
+   end, { torch.randn(3, 4), torch.randn(3, 2) })
+   local mask = torch.ByteTensor{ { 1, 0, 0, 1 }, { 0, 0, 1, 0 }, { 1, 1, 0, 0 } }
+   check('a mask gets a number', function(a)
+      local h = a:exp()
+      h[mask] = 0
+      return h:cmul(h):sum()
+   end, { torch.randn(3, 4) })
+   check('a mask gets a tensor', function(a, b)
+      local h = a:exp()
+      h[mask] = b
+      return h:cmul(h):sum()
+   end, { torch.randn(3, 4), torch.randn(5) })
+   check('a constant gets a tracked row twice', function(a)
+      local out = ad.variable(torch.ones(3, 2))
+      out[1] = a
+      local first = out:sum()
+      out[1] = a:cmul(a)
+      return first * out:cmul(out):sum()
+   end, { torch.randn(2) })
+
+   -- the tensor that was there before is not changed
+   local x = V(torch.Tensor{ 1, 2, 3 })
+   local h = x:mul(1)
+   local before = h.data
+   h[1] = 9
+   tester:eq(before, torch.Tensor{ 1, 2, 3 }, 'the earlier tensor is kept')
+   tester:eq(h.data, torch.Tensor{ 9, 2, 3 }, 'the Variable has the new value')
+   tester:assert(h.requiresGrad and not h:isLeaf(), 'it is a recorded result')
+   h:sum():backward()
+   tester:eq(x.grad, torch.Tensor{ 0, 1, 1 }, 'no gradient for the element that was replaced')
+
+   -- a leaf that requires a gradient
+   tester:assertErrorPattern(function() x[1] = 5 end, 'leaf Variable', 'assignment to a tracked leaf')
+   tester:eq(x.data, torch.Tensor{ 1, 2, 3 }, 'the leaf is unchanged')
+   -- inside noGrad and on plain Variables the tensor itself is changed
+   local p = ad.variable(torch.zeros(3))
+   local pd = p.data
+   p[2] = 7
+   tester:assert(p.data == pd and pd[2] == 7 and not p.requiresGrad, 'assignment to a plain Variable')
+   ad.noGrad(function() x[3] = ad.variable(9) end)
+   tester:eq(x.data, torch.Tensor{ 1, 2, 9 }, 'assignment inside noGrad')
+   -- a plain Variable that gets a tracked value becomes a recorded result
+   p[1] = x[1]
+   tester:assert(p.requiresGrad and p.data ~= pd, 'a plain Variable that gets a tracked value')
+   tester:eq(pd, torch.Tensor{ 0, 7, 0 }, 'its earlier tensor is kept')
+end
+
+function tests.inPlaceMessages()
+   local x = V(torch.randn(3))
+   for _, name in ipairs{ 'zero', 'fill', 'copy', 'resize', 'uniform' } do
+      tester:assertErrorPattern(function() return x[name](x, 1) end, 'in place', name .. ' on a tracked Variable')
+   end
+   local h = x:mul(2)
+   tester:assertErrorPattern(function() h:zero() end, 'in place', 'zero on a result')
+   tester:assertErrorPattern(function() x:cumsum() end, 'no gradient rule', 'a function without a rule')
+end
+
+----------------------------------------------------------------------
+-- installGlobal
+----------------------------------------------------------------------
+
+function tests.installGlobal()
+   local originalSum, originalCat, originalType = torch.sum, torch.cat, torch.type
+   tester:assert(not ad.isGlobalInstalled(), 'not installed at the start')
+   local x = V(torch.randn(3, 4))
+   tester:assertError(function() return torch.sum(x) end, 'torch.sum on a Variable before')
+   ad.installGlobal()
+   local ok, msg = pcall(function()
+      tester:assert(ad.isGlobalInstalled(), 'installed')
+      ad.installGlobal()   -- a second call changes nothing
+      tester:assert(torch.sum ~= originalSum, 'torch.sum is replaced')
+      tester:assert(torch.type == originalType, 'torch.type is not replaced')
+      -- plain tensors as before
+      local t = torch.randn(3, 4)
+      tester:eq(torch.sum(t), originalSum(t), 'sum of a tensor', 1e-12)
+      tester:eq(type(torch.sum(t)), 'number', 'sum of a tensor is a number')
+      tester:eq(torch.cat({ t, t }, 1):size(1), 6, 'cat of tensors')
+      tester:assert(torch.isTensor(torch.cmul(t, t)), 'cmul of tensors gives a tensor')
+      tester:eq(torch.zeros(2, 2), t.new(2, 2):zero(), 'zeros')
+      tester:eq(x:detach():cumprod(1).data, torch.cumprod(x.data, 1), 'cumprod', 1e-12)
+      -- Variables
+      local s = torch.sum(x)
+      tester:assert(ad.isVariable(s) and s.requiresGrad, 'torch.sum of a Variable')
+      tester:assert(ad.isVariable(torch.cat({ x, t }, 1)), 'torch.cat of a table with a Variable')
+      tester:assert(ad.isVariable(torch.cat(t, x, 1)), 'torch.cat of a tensor and a Variable')
+      tester:assert(ad.isVariable(torch.cumsum(x:detach(), 1)), 'a function without a rule')
+      tester:assertErrorPattern(function() return torch.cumsum(x, 1) end, 'no gradient rule', 'the same on a tracked Variable')
+      check('global functions', function(a, b)
+         local h = torch.tanh(torch.cmul(a, b))
+         return torch.sum(torch.cat({ h, torch.exp(a) }, 2)) + torch.mean(torch.pow(b, 2))
+      end, { torch.randn(3, 4), torch.randn(3, 4) })
+      check('methods and operators while installed', function(a, b)
+         local h = (a * b:t()):sigmoid() + a:sum(2)
+         return h:cmul(h):mean()
+      end, { torch.randn(3, 4), torch.randn(3, 4) })
+   end)
+   ad.uninstallGlobal()
+   tester:assert(ok, 'no error while installed: ' .. tostring(msg))
+   tester:assert(not ad.isGlobalInstalled(), 'uninstalled')
+   tester:assert(torch.sum == originalSum and torch.cat == originalCat, 'the original functions are back')
+   tester:assertError(function() return torch.sum(x) end, 'torch.sum on a Variable after')
+   -- methods first used while it was installed still work afterwards
+   tester:eq(x:detach():cumprod(1).data, torch.cumprod(x.data, 1), 'a method first used while installed', 1e-12)
 end
 
 -- The numerical check itself: it must reject a rule that is slightly wrong.
