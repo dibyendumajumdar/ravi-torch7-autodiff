@@ -1525,6 +1525,52 @@ end
 
 local function identity(x) return x:clone() end
 
+function tests.gradcheckRestoresInputOnError()
+   for _, parameter in ipairs{false, true} do
+      for _, sign in ipairs{1, -1} do
+         local t = torch.DoubleTensor{2, 1}
+         local input = parameter and ad.nn.parameter(t) or t
+         local saved = t:clone()
+         local before = ad.isRecording()
+         local marker, calls = {}, 0
+         local function f(x)
+            calls = calls + 1
+            if calls > 1 then
+               tester:assert(not ad.isRecording(), 'numerical evaluation must not record')
+            end
+            -- Let both evaluations of the first element finish before failing.
+            if sign * (x.data[2] - saved[2]) > 0 then error(marker, 0) end
+            return x:sum()
+         end
+
+         local ok, err = pcall(ad.gradcheck, f, {input})
+         tester:assert(not ok and err == marker, 'propagate the original error object')
+         tester:asserteq(calls, sign == 1 and 4 or 5, 'stop at the failed evaluation')
+         tester:asserteq(ad.isRecording(), before, 'restore recording')
+         tester:eq(t, saved, 'restore the original tensor', 0)
+         if parameter then
+            tester:eq(input.data, saved, 'restore the parameter', 0)
+         end
+
+         local pass, diff = ad.gradcheck(function(x) return x:sum() end, {input})
+         tester:assert(pass and diff <= 1e-5, 'check the same input again')
+         tester:eq(t, saved, 'successful check leaves the input unchanged', 0)
+      end
+   end
+end
+
+function tests.gradcheckRestoresCapturedParameter()
+   local p = ad.nn.parameter(torch.DoubleTensor{1})
+   local function f()
+      if p.data[1] < 1 then error('probe failed', 0) end
+      return p:sum()
+   end
+   local ok, err = pcall(ad.gradcheck, f, {p})
+   tester:assert(not ok, 'propagate the failed evaluation')
+   tester:asserteq(err, 'probe failed', 'preserve the error message')
+   tester:asserteq(p.data[1], 1, 'restore the captured parameter')
+end
+
 function tests.gradcheckNonFinite()
    local function checkInvalid(forward, backward, label)
       local function f(x) return customSum(x, forward, backward) end

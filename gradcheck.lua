@@ -12,7 +12,8 @@ comparison error returns false, math.huge regardless of the tolerance.
 An entry of the list may also be a Variable that requires a gradient, such as a parameter of
 a model. It is passed to f as it is (f need not use its arguments: it can call the model),
 its tensor is changed in place for the differences and put back, and its gradient is
-set anew.
+set anew. If a numerical evaluation raises an error, the perturbed element is restored
+before the error is propagated.
 
 opt.eps        step of the differences (default 1e-6)
 opt.tolerance  largest accepted difference (default 1e-5); for a gradient larger than 1
@@ -66,6 +67,13 @@ return function(f, inputs, opt)
       if not ok then error(r, 0) end
       return scalar(r)
    end
+   local function evaluatePair(flat, k, orig)
+      flat[k] = orig + eps
+      local plus = value(table.unpack(plain))
+      flat[k] = orig - eps
+      local minus = value(table.unpack(plain))
+      return plus, minus
+   end
    local out = f(table.unpack(vars))
    if not Variable.isVariable(out) or not out.requiresGrad then
       error('gradcheck: the function did not return a Variable that depends on its inputs')
@@ -86,11 +94,10 @@ return function(f, inputs, opt)
          local flat = t:view(-1)
          for k = 1, flat:size(1) do
             local orig = flat[k]
-            flat[k] = orig + eps
-            local plus = value(table.unpack(plain))
-            flat[k] = orig - eps
-            local minus = value(table.unpack(plain))
+            local ok, plus, minus = pcall(evaluatePair, flat, k, orig)
             flat[k] = orig
+            -- On failure the second result is the error from either evaluation.
+            if not ok then error(plus, 0) end
             local numeric = (plus - minus) / (2 * eps)
             local a = analytic[k]
             -- A NaN passed to math.max can leave the previous maximum unchanged.
