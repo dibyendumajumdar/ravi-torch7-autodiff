@@ -31,7 +31,13 @@ function autodiff.noGrad(fn, ...)
    local state = Variable.state
    local previous = state.recording
    state.recording = false
-   local results = table.pack(pcall(fn, ...))
+   local results = table.pack(xpcall(fn, function(message)
+      -- keep the place of the error: it would be lost when the error is raised again
+      if type(message) == 'string' then
+         return debug.traceback(message, 2)
+      end
+      return message
+   end, ...))
    state.recording = previous
    if not results[1] then
       error(results[2], 0)
