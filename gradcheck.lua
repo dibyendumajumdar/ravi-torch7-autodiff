@@ -6,7 +6,8 @@ Numerical check of gradients.
 
 f takes one Variable for each tensor and returns a Variable with one element (or with more,
 which are then added up). The gradients from backward() are compared with central
-differences on every element of every tensor.
+differences on every element of the selected tensors. A non-finite derivative or
+comparison error returns false, math.huge regardless of the tolerance.
 
 An entry of the list may also be a Variable that requires a gradient, such as a parameter of
 a model. It is passed to f as it is (f need not use its arguments: it can call the model),
@@ -19,6 +20,10 @@ opt.tolerance  largest accepted difference (default 1e-5); for a gradient larger
 opt.only       list of positions: check only these inputs
 ]]
 local Variable = require 'autodiff.Variable'
+
+local function finite(x)
+   return x > -math.huge and x < math.huge
+end
 
 local function scalar(v)
    local d = Variable.unwrap(v)
@@ -87,9 +92,17 @@ return function(f, inputs, opt)
             local minus = value(table.unpack(plain))
             flat[k] = orig
             local numeric = (plus - minus) / (2 * eps)
-            -- relative to the size of the gradient where that is above 1
-            local scale = math.max(1, math.abs(numeric), math.abs(analytic[k]))
-            maxError = math.max(maxError, math.abs(numeric - analytic[k]) / scale)
+            local a = analytic[k]
+            -- A NaN passed to math.max can leave the previous maximum unchanged.
+            if not finite(a) or not finite(numeric) then
+               return false, math.huge
+            end
+            local scale = math.max(1, math.abs(numeric), math.abs(a))
+            local err = math.abs(numeric - a) / scale
+            if not finite(err) then
+               return false, math.huge
+            end
+            maxError = math.max(maxError, err)
          end
       end
    end

@@ -1484,6 +1484,75 @@ function tests.trainClassifier()
 end
 
 -- The numerical check itself: it must reject a rule that is slightly wrong.
+-- Supply a gradient independently of the forward function so a bad rule
+-- and a bad central difference can be tested separately.
+local function customSum(x, forward, backward)
+   return ad.Variable.apply('customSum', forward, 'grad', { backward }, x):sum()
+end
+
+local function identity(x) return x:clone() end
+
+function tests.gradcheckNonFinite()
+   local function checkInvalid(forward, backward, label)
+      local function f(x) return customSum(x, forward, backward) end
+      for _, parameter in ipairs{false, true} do
+         local t = torch.DoubleTensor{0, 0}
+         local input = parameter and ad.nn.parameter(t) or t
+         local ok, err = ad.gradcheck(f, {input})
+         tester:assert(not ok and err == math.huge, label)
+         tester:eq(t, torch.DoubleTensor{0, 0}, 'input restored after ' .. label, 0)
+      end
+   end
+
+   for _, bad in ipairs{0/0, math.huge, -math.huge} do
+      checkInvalid(identity, function(g)
+         local dx = g:clone()
+         dx[2] = bad
+         return dx
+      end, 'analytical gradient ' .. tostring(bad))
+      for _, sign in ipairs{1, -1} do
+         checkInvalid(function(x)
+            local y = x:clone()
+            if sign * x[2] > 0 then y[2] = bad end
+            return y
+         end, identity, 'perturbation ' .. sign .. ' gives ' .. tostring(bad))
+      end
+   end
+
+   -- Both evaluations are finite, but their difference overflows.
+   checkInvalid(function(x) return x:sign():mul(1e308) end, identity, 'overflow in central difference')
+
+   -- Finite derivatives of opposite signs can overflow when subtracted.
+   local function opposite(x)
+      return customSum(x, function(t) return t:clone():mul(1e308) end,
+         function(g) return g:clone():mul(-1e308) end)
+   end
+   local ok, err = ad.gradcheck(opposite, {torch.DoubleTensor{0}}, {tolerance = math.huge})
+   tester:assert(not ok and err == math.huge, 'overflow in the comparison')
+end
+
+function tests.gradcheckOnly()
+   local function f(x, y)
+      return x:sum() + customSum(y, identity, function(g) return g:clone():fill(0/0) end)
+   end
+   local inputs = {torch.DoubleTensor{0}, ad.nn.parameter(torch.DoubleTensor{0})}
+   local ok = ad.gradcheck(f, inputs, {only = {1}})
+   tester:assert(ok, 'ignore the unselected gradient')
+   local both, err = ad.gradcheck(f, inputs, {only = {1, 2}, tolerance = math.huge})
+   tester:assert(not both and err == math.huge, 'a non-finite gradient fails at any tolerance')
+end
+
+function tests.gradcheckFiniteTolerance()
+   local function f(x)
+      return customSum(x, identity, function(g) return g:clone():mul(1.01) end)
+   end
+   local inputs = {torch.DoubleTensor{0}}
+   local loose, err = ad.gradcheck(f, inputs, {tolerance = 0.02})
+   local strict, err2 = ad.gradcheck(f, inputs, {tolerance = 0.005})
+   tester:assert(loose and not strict, 'finite errors respect tolerance')
+   tester:assert(err == err2 and math.abs(err - 0.01 / 1.01) < 1e-12, 'relative error')
+end
+
 function tests.gradcheckDetectsWrongRule()
    local Variable = ad.Variable
    local function square(wrong)
