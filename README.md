@@ -41,14 +41,23 @@ print(x.grad)                     -- 2, 4, 6
 | `ad.installGlobal()`, `ad.uninstallGlobal()` | Make the functions of the global `torch` table accept Variables (`torch.sum(x)`), and undo it. See below. |
 | `ad.gradcheck(f, {tensors} [, opt])` | Compares the gradients of `f` with numerical ones; returns `ok, maxError`. |
 
-Functions with a gradient rule: `abs add baddbmm bmm cat cdiv clamp clone cmax cmin cmul
-contiguous cos cosh cpow csub div double exp expand expandAs float gather ger index inverse
-log log1p long max mean min mul narrow neg pow repeatTensor reshape select sigmoid sin sinh
-sqrt squeeze sub sum t tan tanh transpose typeAs view viewAs`. `add(x, number, y)` is
-`x + number * y`; `pow` takes a number or a tensor as the exponent.
+Functions with a gradient rule (77): `abs add baddbmm bmm cat cdiv cinv clamp clone cmax cmin
+cmul contiguous cos cosh cpow csub cumsum div dot double erf erfc exp expand expandAs expm1
+float gather ger index inverse lgamma log log10 log1p log2 long maskedFill maskedSelect max
+mean min mm mul mv narrow neg norm permute pow repeatTensor reshape rsqrt select sigmoid sin
+sinh sort sqrt squeeze std sub sum t take tan tanh topk transpose tril triu typeAs unsqueeze
+var view viewAs`. Some notes:
+
+* `add(x, number, y)` is `x + number * y`; `pow` takes a number or a tensor as the exponent.
+* `x:maskedFill(mask, value)` returns a changed copy (the Torch method changes its tensor). The
+  mask is broadcast, so a `T x T` mask can be applied to a `B x H x T x T` tensor.
+* `x:unsqueeze(dim)` puts in a dimension of size 1. Torch7 has no such function.
+* `sort` and `topk` return values and indexes; the values have a gradient.
+* `x:split(size [, dim])` and `x:chunk(n [, dim])` return a list of Variables, each with a
+  gradient.
 
 Functions without a gradient, whose result is a Variable that needs none: `lt le gt ge eq ne
-all any floor ceil round sign`.
+all any floor ceil round trunc sign multinomial nonzero`.
 
 Any other Torch function can be called on a Variable that does not require a gradient (or
 inside `ad.noGrad`). On one that does, it is an error: nothing is differentiated silently
@@ -75,7 +84,8 @@ No data is copied for this. Plain tensors outside autodiff are not affected.
 
 Dimensions count from 1 as everywhere in Torch7. A negative number counts from the end: `-1`
 is the last dimension. It is accepted by `sum mean max min select narrow index gather
-transpose squeeze cat size`. `select` also takes a negative index: `x:select(-1, -1)` is the
+transpose squeeze cat size std var norm cumsum sort topk permute unsqueeze split chunk`.
+`select` also takes a negative index: `x:select(-1, -1)` is the
 last element along the last dimension.
 
 ## The global torch table

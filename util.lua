@@ -37,8 +37,25 @@ end
 compared from the last dimension backwards; two sizes fit if they are equal or one of them
 is 1; a missing dimension counts as 1. Returns the two tensors, expanded where needed
 (without copying). Anything that is not a pair of tensors is returned as it is. ]]
+-- true if two tensors, which may be of different types, have the same size
+local function sameSize(a, b)
+   local nd = a:dim()
+   if nd ~= b:dim() then
+      return false
+   end
+   for i = 1, nd do
+      if a:size(i) ~= b:size(i) then return false end
+   end
+   return true
+end
+
 function util.broadcast(a, b)
-   if not (isTensor(a) and isTensor(b)) or a:isSameSizeAs(b) then
+   if not (isTensor(a) and isTensor(b)) then
+      return a, b
+   end
+   if torch.type(a) == torch.type(b) then
+      if a:isSameSizeAs(b) then return a, b end
+   elseif sameSize(a, b) then
       return a, b
    end
    local da, db = a:dim(), b:dim()

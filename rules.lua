@@ -22,6 +22,9 @@ Changes:
  * the element-wise functions and operators broadcast their arguments (util.broadcast);
  * add takes the form add(x, number, y);
  * the rule for x[k] = v (set) copies the tensor, where autograd changed it in place;
+ * new rules, at the end of the rules with a gradient: maskedFill, maskedSelect, erf, erfc,
+   expm1, rsqrt, cinv, log2, log10, lgamma, mm, mv, dot, permute, unsqueeze, var, std, norm,
+   cumsum, tril, triu, take, sort, topk;
  * a rule may have a `prepare` function that normalises the arguments before the call:
    it is used to accept negative dimension numbers.
 ]]
@@ -502,6 +505,237 @@ grad.baddbmm = {
 }
 
 ----------------------------------------------------------------------
+-- Rules that autograd does not have (written for autodiff)
+----------------------------------------------------------------------
+
+-- a gradient that belongs to a number, as a number
+local function asNumber(g)
+   if isTensor(g) then
+      return torch.sum(g)
+   end
+   return g
+end
+
+-- maskedFill(x, mask, value): a copy of x with `value` where the mask is 1. x and the mask
+-- are broadcast against each other. (The Torch method changes x in place; this does not.)
+grad.maskedFill = {
+   fn = function(x, mask, value)
+      x, mask = broadcast(x, mask)
+      local out = x:clone()
+      out:maskedFill(mask, value)
+      return out
+   end,
+   function(g, ans, x, mask, value)
+      local out = g:clone()
+      local _, m = broadcast(out, mask)
+      out:maskedFill(m, 0)
+      return unbroadcast(out, ans, x)
+   end,
+   none,
+   function(g, ans, x, mask, value)
+      local _, m = broadcast(g, mask)
+      return torch.sum(g:maskedSelect(m))
+   end,
+}
+grad.maskedSelect = {
+   function(g, ans, x, mask)
+      local out = util.zerosLike(x)
+      out:maskedCopy(mask, g)
+      return out
+   end,
+   none,
+}
+
+local twoOverSqrtPi = 2 / math.sqrt(math.pi)
+local function erfDerivative(x, factor)
+   if isTensor(x) then
+      return torch.exp(-torch.cmul(x, x)):mul(factor)
+   end
+   return math.exp(-x * x) * factor
+end
+grad.erf = {
+   function(g, ans, x) return elemwiseMul(g, erfDerivative(x, twoOverSqrtPi)) end,
+}
+grad.erfc = {
+   function(g, ans, x) return elemwiseMul(g, erfDerivative(x, -twoOverSqrtPi)) end,
+}
+grad.expm1 = {
+   function(g, ans, x) return elemwiseMul(g, ans + 1) end,
+}
+grad.rsqrt = {
+   function(g, ans, x) return elemwiseMul(g, pow(ans, 3) * -0.5) end,
+}
+grad.cinv = {
+   function(g, ans, x) return elemwiseMul(-g, pow(ans, 2)) end,
+}
+grad.log2 = {
+   function(g, ans, x) return elemwiseDiv(g, x * math.log(2)) end,
+}
+grad.log10 = {
+   function(g, ans, x) return elemwiseDiv(g, x * math.log(10)) end,
+}
+grad.lgamma = {
+   function(g, ans, x) return elemwiseMul(g, torch.digamma(x)) end,
+}
+
+-- The matrix products by name
+grad.mm = {
+   function(g, ans, x, y) return torch.mm(g, y:t()) end,
+   function(g, ans, x, y) return torch.mm(x:t(), g) end,
+}
+grad.mv = {
+   function(g, ans, m, v) return torch.ger(g, v) end,
+   function(g, ans, m, v) return torch.mv(m:t(), g) end,
+}
+grad.dot = {
+   function(g, ans, x, y) return y * asNumber(g) end,
+   function(g, ans, x, y) return x * asNumber(g) end,
+}
+
+-- permute(x, d1, d2, ...): the gradient is permuted back
+grad.permute = {
+   prepare = function(values, n)
+      local x = values[1]
+      if isTensor(x) then
+         for i = 2, n do
+            local d = values[i]
+            if type(d) == 'number' and d < 0 then values[i] = x:dim() + 1 + d end
+         end
+      end
+   end,
+   function(g, ans, x, ...)
+      local perm = { ... }
+      local inverse = {}
+      for i = 1, #perm do inverse[perm[i]] = i end
+      return g:permute(table.unpack(inverse))
+   end,
+}
+
+-- unsqueeze(x, dim): a dimension of size 1 is put in at position dim. Torch7 has no such
+-- function; it is here because PyTorch code uses it often.
+grad.unsqueeze = {
+   fn = function(x, dim)
+      local nd = x:dim()
+      if dim < 0 then dim = nd + 2 + dim end
+      if dim < 1 or dim > nd + 1 then
+         error('autodiff: unsqueeze: the dimension is out of range', 0)
+      end
+      local size = x:size():totable()
+      table.insert(size, dim, 1)
+      return x:contiguous():view(table.unpack(size))
+   end,
+   function(g, ans, x) return g:contiguous():view(x:size()) end,
+   none,
+}
+
+-- var and std: over all elements (divided by n - 1), or var(x, dim [, flag]) where a true
+-- flag divides by n and not by n - 1
+local function spreadRule(isStd)
+   return {
+      prepare = dim2,
+      function(g, ans, x, dim, flag)
+         if not dim then
+            local s = asNumber(g)
+            local d = x - torch.mean(x)
+            if isStd then
+               return d:mul(s / ((x:nElement() - 1) * ans))
+            end
+            return d:mul(2 * s / (x:nElement() - 1))
+         end
+         local n = x:size(dim)
+         local denominator = flag and n or (n - 1)
+         local d = x - torch.mean(x, dim):expandAs(x)
+         if isStd then
+            return d:cmul(torch.cdiv(g, ans):expandAs(x)):div(denominator)
+         end
+         return d:cmul(g:expandAs(x)):mul(2 / denominator)
+      end,
+      none, none,
+   }
+end
+grad.var = spreadRule(false)
+grad.std = spreadRule(true)
+
+-- norm(x [, p [, dim]]); p is 2 if it is not given
+grad.norm = {
+   prepare = dimAt(3),
+   function(g, ans, x, p, dim)
+      p = p or 2
+      if not dim then
+         local s = asNumber(g)
+         if p == 2 then
+            return x * (s / ans)
+         elseif p == 1 then
+            return torch.sign(x):mul(s)
+         end
+         return torch.cmul(x, torch.pow(torch.abs(x), p - 2)):mul(s / ans ^ (p - 1))
+      end
+      local ge, ae = g:expandAs(x), ans:expandAs(x)
+      if p == 2 then
+         return torch.cmul(x, torch.cdiv(ge, ae))
+      elseif p == 1 then
+         return torch.sign(x):cmul(ge)
+      end
+      return torch.cmul(x, torch.pow(torch.abs(x), p - 2)):cmul(torch.cdiv(ge, torch.pow(ae, p - 1)))
+   end,
+   none, none,
+}
+
+-- cumsum(x [, dim]); the dimension is 1 if it is not given
+grad.cumsum = {
+   prepare = dim2,
+   function(g, ans, x, dim)
+      dim = dim or 1
+      local total = torch.sum(g, dim):expandAs(g)
+      return total - torch.cumsum(g, dim) + g
+   end,
+   none,
+}
+
+local function triangleRule(name)
+   return {
+      function(g, ans, x, k)
+         if k then
+            return torch[name](g, k)
+         end
+         return torch[name](g)
+      end,
+      none,
+   }
+end
+grad.tril = triangleRule('tril')
+grad.triu = triangleRule('triu')
+
+-- take(x, index): the elements of x at the given positions, counted over the whole tensor
+grad.take = {
+   function(g, ans, x, index)
+      return util.zerosLike(x):put(index, g, true)
+   end,
+   none,
+}
+
+-- sort and topk return the values and their indexes. The values have a gradient: it goes
+-- back to the places the values came from. The rule finds these by sorting once more.
+grad.sort = {
+   prepare = dim2,
+   function(g, ans, x, ...)
+      local dim = (...) or x:dim()
+      local _, index = torch.sort(x, ...)
+      return util.zerosLike(x):scatter(dim, index, g)
+   end,
+   none, none,
+}
+grad.topk = {
+   prepare = dimAt(3),
+   function(g, ans, x, k, ...)
+      local dim = (...) or x:dim()
+      local _, index = torch.topk(x, k, ...)
+      return util.zerosLike(x):scatter(dim, index, g)
+   end,
+   none, none, none, none,
+}
+
+----------------------------------------------------------------------
 -- Functions whose result has no gradient: they may be applied to a Variable that
 -- requires a gradient, and the result does not.
 ----------------------------------------------------------------------
@@ -515,7 +749,7 @@ for _, name in ipairs{'lt', 'le', 'gt', 'ge', 'eq', 'ne'} do
       end,
    }
 end
-for _, name in ipairs{'all', 'any', 'floor', 'ceil', 'round', 'sign'} do
+for _, name in ipairs{'all', 'any', 'floor', 'ceil', 'round', 'sign', 'trunc', 'multinomial', 'nonzero'} do
    rules.nograd[name] = true
 end
 

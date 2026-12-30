@@ -176,9 +176,16 @@ local function kindOf(name)
    return 'other'
 end
 
+-- Functions that are written with other functions on Variables, by name
+local composites = {}
+Variable.composites = composites
+
 -- A function that accepts Variables, for the torch function `name`.
 -- With a rule it has the out-of-place meaning: torch.add(x, y), not x:add(y).
 local function wrapTorch(name)
+   if Variable.composites[name] then
+      return Variable.composites[name]
+   end
    local kind, rule = kindOf(name)
    local fn
    if kind == 'other' then
@@ -242,6 +249,34 @@ function methods:backward(gradOutput, opt)
    return require('autodiff.engine').backward(self, gradOutput, opt)
 end
 
+-- split(x, size [, dim]): a list of pieces of the given size along the dimension (1 if not
+-- given); the last piece may be smaller. Each piece is made with narrow.
+function composites.split(x, size, dim)
+   if not isVariable(x) then
+      x = new(x, false)
+   end
+   local nd = x.data:dim()
+   dim = dim or 1
+   if dim < 0 then dim = nd + 1 + dim end
+   local total = x.data:size(dim)
+   local pieces = {}
+   local start = 1
+   while start <= total do
+      local len = math.min(size, total - start + 1)
+      pieces[#pieces + 1] = x:narrow(dim, start, len)
+      start = start + len
+   end
+   return pieces
+end
+
+-- chunk(x, n [, dim]): a list of n pieces of equal size (the last may be smaller)
+function composites.chunk(x, n, dim)
+   local data = unwrap(x)
+   local d = dim or 1
+   if d < 0 then d = data:dim() + 1 + d end
+   return composites.split(x, math.ceil(data:size(d) / n), dim)
+end
+
 ----------------------------------------------------------------------
 -- Metatable
 ----------------------------------------------------------------------
@@ -251,7 +286,8 @@ function Variable.__index(self, k)
       local m = methods[k]
       if m == nil then
          local data = rawget(self, 'data')
-         if type(torch[k]) == 'function' or (isTensor(data) and type(data[k]) == 'function') then
+         if composites[k] or rules.grad[k] or type(torch[k]) == 'function' or
+            (isTensor(data) and type(data[k]) == 'function') then
             m = wrapTorch(k)
             methods[k] = m
          end
