@@ -810,6 +810,39 @@ function tests.rulesStatistics()
    tester:eq(V(t):cumsum(2).data, t:cumsum(2), 'cumsum value', 1e-12)
 end
 
+function tests.normZeroComponents()
+   local x = V(torch.DoubleTensor{0, 1})
+   x:norm(1.5):backward()
+   tester:asserteq(x.grad[1], 0, 'zero component')
+   tester:asserteq(x.grad[2], 1, 'unit component')
+
+   -- Both rows have positive norm. Use different upstream gradients per row.
+   local t = torch.DoubleTensor{{0, -4, 1}, {1, 0, 0}}
+   local m = V(t:clone())
+   m:norm(1.5, -1):backward(torch.DoubleTensor{{3}, {-2}})
+   local c = 3 / 9^(1/3)
+   tester:eq(m.grad, torch.DoubleTensor{{0, -2*c, c}, {-2, 0, 0}}, 'row gradients', 1e-12)
+   tester:asserteq(m.grad[1][1], 0)
+   tester:asserteq(m.grad[2][2], 0)
+   tester:asserteq(m.grad[2][3], 0)
+   tester:eq(m.data, t, 'norm backward preserves its input', 0)
+
+   -- At p = 1 the chosen subgradient at zero is zero.
+   local a = V(t:clone())
+   a:norm(1):backward()
+   tester:eq(a.grad, torch.sign(t), 'L1 gradient', 0)
+   local b = V(t:clone())
+   b:norm(1, 2):sum():backward()
+   tester:eq(b.grad, torch.sign(t), 'L1 row gradients', 0)
+
+   for _, p in ipairs{1.25, 1.5, 1.75, 2, 3} do
+      local name = 'norm ' .. p
+      check(name, function(v) return v:norm(p) end, {t})
+      check(name .. ' dim 2', function(v) return v:norm(p, 2):sum() end, {t})
+      check(name .. ' dim -1', function(v) return v:norm(p, -1):sum() end, {t})
+   end
+end
+
 function tests.rulesTriangleTakeSort()
    local m = torch.randn(4, 4)
    check('tril', function(a) local s = a:tril() return s:cmul(s):cmul(a):sum() end, { m })

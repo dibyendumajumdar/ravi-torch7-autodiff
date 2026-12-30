@@ -656,6 +656,14 @@ end
 grad.var = spreadRule(false)
 grad.std = spreadRule(true)
 
+local function normNumerator(x, p)
+   if p > 1 and p < 2 then
+      -- At zero, x * abs(x)^(p-2) would multiply zero by infinity.
+      return torch.sign(x):cmul(torch.abs(x):pow(p - 1))
+   end
+   return torch.cmul(x, torch.pow(torch.abs(x), p - 2))
+end
+
 -- norm(x [, p [, dim]]); p is 2 if it is not given
 grad.norm = {
    prepare = dimAt(3),
@@ -668,7 +676,7 @@ grad.norm = {
          elseif p == 1 then
             return torch.sign(x):mul(s)
          end
-         return torch.cmul(x, torch.pow(torch.abs(x), p - 2)):mul(s / ans ^ (p - 1))
+         return normNumerator(x, p):mul(s / ans ^ (p - 1))
       end
       local ge, ae = g:expandAs(x), ans:expandAs(x)
       if p == 2 then
@@ -676,7 +684,7 @@ grad.norm = {
       elseif p == 1 then
          return torch.sign(x):cmul(ge)
       end
-      return torch.cmul(x, torch.pow(torch.abs(x), p - 2)):cmul(torch.cdiv(ge, torch.pow(ae, p - 1)))
+      return normNumerator(x, p):cmul(torch.cdiv(ge, torch.pow(ae, p - 1)))
    end,
    none, none,
 }
