@@ -127,6 +127,18 @@ end
 
 autodiff.gradcheck = require 'autodiff.gradcheck'
 
+-- functions of a network without state: relu, gelu, softmax, crossEntropy ...
+autodiff.functional = require 'autodiff.functional'
+
+-- modules: Module, Linear, Embedding, LayerNorm, Dropout, Sequential ..., and wrap
+autodiff.nn = require 'autodiff.modules'
+
+-- class(name [, parent]): a new class; see modules.lua
+autodiff.class = autodiff.nn.class
+
+-- optimizers: SGD, Adam, AdamW
+autodiff.optim = require 'autodiff.optimizers'
+
 -- Runs the tests of the package.
 function autodiff.test(tests)
    _G.__autodiff_tests = tests

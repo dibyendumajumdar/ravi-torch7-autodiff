@@ -2,10 +2,16 @@
 Numerical check of gradients.
 
    ok, maxError = gradcheck(f, {tensor1, tensor2, ...} [, opt])
+   ok, maxError = gradcheck(f, model:parameters() [, opt])
 
 f takes one Variable for each tensor and returns a Variable with one element (or with more,
 which are then added up). The gradients from backward() are compared with central
 differences on every element of every tensor.
+
+An entry of the list may also be a Variable that requires a gradient, such as a parameter of
+a model. It is passed to f as it is (f need not use its arguments: it can call the model),
+its tensor is changed in place for the differences and put back, and its gradient is
+set anew.
 
 opt.eps        step of the differences (default 1e-6)
 opt.tolerance  largest accepted difference (default 1e-5); for a gradient larger than 1
@@ -31,9 +37,29 @@ return function(f, inputs, opt)
    for _, i in ipairs(opt.only or {}) do check[i] = true end
 
    local vars, plain = {}, {}
+   local tensors = {}
    for i, t in ipairs(inputs) do
-      vars[i] = Variable.new(t, check[i])
-      plain[i] = Variable.new(t, false)
+      if Variable.isVariable(t) then
+         if not t.requiresGrad then
+            error('gradcheck: Variable ' .. i .. ' does not require a gradient')
+         end
+         rawset(t, 'grad', nil)
+         vars[i], plain[i], tensors[i] = t, t, t.data
+      else
+         vars[i] = Variable.new(t, check[i])
+         plain[i] = Variable.new(t, false)
+         tensors[i] = t
+      end
+   end
+   inputs = tensors
+   local state = Variable.state
+   local function value(...)
+      local previous = state.recording
+      state.recording = false
+      local ok, r = pcall(f, ...)
+      state.recording = previous
+      if not ok then error(r, 0) end
+      return scalar(r)
    end
    local out = f(table.unpack(vars))
    if not Variable.isVariable(out) or not out.requiresGrad then
@@ -56,9 +82,9 @@ return function(f, inputs, opt)
          for k = 1, flat:size(1) do
             local orig = flat[k]
             flat[k] = orig + eps
-            local plus = scalar(f(table.unpack(plain)))
+            local plus = value(table.unpack(plain))
             flat[k] = orig - eps
-            local minus = scalar(f(table.unpack(plain)))
+            local minus = value(table.unpack(plain))
             flat[k] = orig
             local numeric = (plus - minus) / (2 * eps)
             -- relative to the size of the gradient where that is above 1

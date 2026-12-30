@@ -191,9 +191,7 @@ end
 
 function util.indexAdd(g, x, dim, index)
    local out = x.new(x:size()):zero()
-   for i = 1, index:size(1) do
-      out:narrow(dim, index[i], 1):add(g:narrow(dim, i, 1))
-   end
+   out:indexAdd(dim, index, g)
    return out
 end
 

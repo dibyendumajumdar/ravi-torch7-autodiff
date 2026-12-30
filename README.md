@@ -6,9 +6,10 @@ remember how they were computed, and `backward()`.
 It is part of the [Suravi](https://github.com/dibyendumajumdar/Suravi) distribution and runs
 on Lua 5.5 and on Ravi. It needs only the `torch` package.
 
-**Status: work in progress.** What is here now is the core: the `Variable` class, the
-gradient rules, broadcasting, `backward()` and the numerical gradient check. Modules (`nn`)
-and optimizers are not written yet. The design and the plan are in
+**Status: work in progress.** It has the `Variable` class with gradient rules for 77
+Torch functions, broadcasting and `backward()`; modules and layers (`ad.nn`), functions
+(`ad.functional`) and optimizers (`ad.optim`). Still to come: an example and its place in the
+Suravi build. The design and the plan are in
 [autodiff-design.md](https://github.com/dibyendumajumdar/Suravi/blob/master/Documentation/autodiff-design.md).
 
 ## Example
@@ -63,6 +64,132 @@ Any other Torch function can be called on a Variable that does not require a gra
 inside `ad.noGrad`). On one that does, it is an error: nothing is differentiated silently
 wrong. Functions that change their tensor in place (`zero`, `fill`, `copy`, `resize`
 ...) are among these: use them inside `ad.noGrad` or on `x.data`.
+
+## Modules, functions and optimizers
+
+A model is a class derived from `ad.nn.Module`. Parameters and child modules are found from
+its fields; nothing has to be registered.
+
+```lua
+local ad = require 'autodiff'
+local nn, F = ad.nn, ad.functional
+
+local Net, parent = ad.class('Net', nn.Module)
+
+function Net:__init(nIn, nHidden, nClasses)
+   parent.__init(self)
+   self.hidden = nn.Linear(nIn, nHidden)
+   self.norm = nn.LayerNorm(nHidden)
+   self.drop = nn.Dropout(0.1)
+   self.out = nn.Linear(nHidden, nClasses)
+end
+
+function Net:forward(x)
+   return self.out(self.drop(F.gelu(self.norm(self.hidden(x)))))
+end
+
+local model = Net(6, 16, 3)
+local optimizer = ad.optim.AdamW(model:parameters(), {lr = 0.01})
+
+local x = torch.randn(32, 6)                      -- a batch of inputs
+local labels = torch.LongTensor(32):random(1, 3)  -- class numbers from 1
+
+model:train()
+for step = 1, 100 do
+   local loss = F.crossEntropy(model(x), labels)
+   optimizer:zeroGrad()
+   loss:backward()
+   optimizer:step()
+end
+
+model:eval()
+torch.save('model.t7', model:stateDict())
+```
+
+**`ad.class(name [, parent])`** returns a new class and the parent. An object is made by
+calling the class, which calls `__init`.
+
+**`ad.nn.Module`**
+
+| | |
+|---|---|
+| `model(x)` | Calls `model:forward(x)`. |
+| `model:parameters()` | The parameters as a list of Variables: every field that is a Variable requiring a gradient, in this module and the modules in its fields. The order is that of the field names. A Variable used in two places (tied weights) is listed once. |
+| `model:namedParameters()` | A table from name (`'hidden.weight'`) to Variable, and the list of names in order. |
+| `model:numParameters()` | The number of elements in all parameters. |
+| `model:children()`, `model:modules()`, `model:apply(fn)` | The modules directly below; this module and all below; call `fn` on each of these. |
+| `model:train()`, `model:eval()` | Training or evaluation mode (`model.training`), for dropout. |
+| `model:zeroGrad()` | Sets the gradients of all parameters to zero. |
+| `model:float()`, `model:double()`, `model:type(name)` | Convert all Variables in the fields. |
+| `model:stateDict()` | A table from name to the tensor of each parameter, for `torch.save`. |
+| `model:loadStateDict(t [, strict])` | Copies such a table into the parameters. Names and sizes must agree; with `strict = false` missing names are left alone. |
+
+`ad.nn.parameter(tensor)` makes a Variable that requires a gradient. A Variable that does not
+(a mask, say) can be kept in a field too: it is converted by `type` but is not a parameter
+and is not saved by `stateDict`.
+
+**Layers**
+
+| | |
+|---|---|
+| `nn.Linear(nIn, nOut [, {bias = false}])` | `x * weight^T + bias`; `weight` is `nOut x nIn` as in PyTorch. The input has `nIn` in its last dimension. |
+| `nn.Embedding(n, size)` | `forward(indexes)` gives the rows with these numbers (from 1); the result has the size of `indexes` plus one dimension. |
+| `nn.LayerNorm(size [, {eps = 1e-5, bias = false}])` | Normalises along the last dimension. |
+| `nn.Dropout(p)` | Active in training mode. |
+| `nn.ReLU()`, `nn.GELU([ 'tanh' ])`, `nn.Tanh()`, `nn.Sigmoid()` | |
+| `nn.Sequential(m1, m2, ...)` | Calls the modules in order. `seq[i]`, `#seq`, `seq:add(m)`. |
+| `nn.ModuleList(m1, ...)` or `nn.ModuleList{...}` | A list of modules without `forward`. |
+| `nn.clipGradNorm(parameters, maxNorm)` | Scales the gradients if their norm is above `maxNorm`; returns the norm. |
+
+**`ad.functional`**: `relu`, `tanh`, `sigmoid`, `gelu(x [, 'tanh'])`, `softmax(x [, dim])`,
+`logSoftmax(x [, dim])`, `crossEntropy(logits, targets [, {reduction = 'mean'}])`,
+`nllLoss(logProbabilities, targets [, opt])`, `mseLoss(input, target [, opt])`,
+`linear(x, weight [, bias])`, `embedding(weight, indexes)`,
+`layerNorm(x [, weight [, bias [, eps]]])`, `dropout(x, p [, training])`.
+The classes are in the last dimension of `logits`, of any number of dimensions; `targets`
+holds class numbers from 1. `reduction` is `'mean'`, `'sum'` or `'none'`.
+
+**`ad.optim`**
+
+| | Options and defaults |
+|---|---|
+| `optim.SGD(params, opt)` | `lr = 0.01, momentum = 0, dampening = 0, weightDecay = 0, nesterov = false` |
+| `optim.Adam(params, opt)` | `lr = 0.001, betas = {0.9, 0.999}, eps = 1e-8, weightDecay = 0` (added to the gradient) |
+| `optim.AdamW(params, opt)` | the same with `weightDecay = 0.01`, applied to the weights directly |
+
+`optimizer:step()` updates the parameters from their gradients; `optimizer:zeroGrad()` sets
+the gradients to zero; `optimizer:setLr(lr)` changes the learning rate. `params` is a list of
+Variables, or a list of groups with their own options:
+
+```lua
+local optimizer = ad.optim.AdamW({
+   { params = weights, weightDecay = 0.1 },
+   { params = biases,  weightDecay = 0 },
+}, {lr = 3e-4})
+```
+
+An option with an unknown name is an error.
+
+**Modules of the Torch7 `nn` package.** `ad.nn.wrap(m)` makes a module of the `nn` package,
+or a whole `nn.Sequential`, usable as a module here, for layers that have no rule in autodiff
+(convolutions, pooling, batch normalisation):
+
+```lua
+local tnn = require 'nn'     -- the Torch7 package, under a name that is not taken by ad.nn
+local conv = ad.nn.wrap(tnn.Sequential()
+   :add(tnn.SpatialConvolution(3, 16, 3, 3))
+   :add(tnn.ReLU())
+   :add(tnn.SpatialMaxPooling(2, 2)))
+local h = conv(images)          -- a Variable; conv:parameters() are the weights of the nn modules
+```
+
+It takes one tensor and gives one tensor. To the engine it is a single operation whose
+gradient comes from the module's own `backward`. A module that draws random numbers in
+`forward` (such as `nn.Dropout`) must not be called twice inside one wrapped computation
+that is differentiated; use `ad.nn.Dropout` outside the wrapper.
+
+`ad.gradcheck(f, model:parameters())` checks the gradients of a model's parameters; `f` then
+takes no notice of its arguments and calls the model.
 
 ## Broadcasting
 

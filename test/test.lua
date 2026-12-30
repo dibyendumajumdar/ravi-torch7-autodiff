@@ -899,6 +899,590 @@ function tests.attentionHead()
    end, { torch.randn(B, Tm, C), torch.randn(C, C):mul(0.5), torch.randn(C, C):mul(0.5), torch.randn(C, C):mul(0.5) })
 end
 
+----------------------------------------------------------------------
+-- functional
+----------------------------------------------------------------------
+local F = ad.functional
+local nn = ad.nn
+
+function tests.functionalActivations()
+   local t = torch.randn(3, 4)
+   tester:eq(F.relu(t).data, torch.cmax(t, 0), 'relu value')
+   tester:eq(F.tanh(V(t)).data, torch.tanh(t), 'tanh value')
+   tester:eq(F.sigmoid(V(t)).data, torch.sigmoid(t), 'sigmoid value')
+   -- GELU: known values
+   local g = F.gelu(torch.Tensor{ -1, 0, 1, 2 }).data
+   tester:eq(g, torch.Tensor{ -0.158655253931457, 0, 0.841344746068543, 1.954499736103642 }, 'gelu values', 1e-9)
+   local ga = F.gelu(torch.Tensor{ -1, 0, 1, 2 }, 'tanh').data
+   tester:eq(ga, torch.Tensor{ -0.158808009, 0, 0.841191991, 1.954597694 }, 'gelu tanh values', 1e-7)
+   check('relu', function(a) return F.relu(a):cmul(a):sum() end, { t })
+   check('gelu', function(a) return F.gelu(a):cmul(a):sum() end, { t })
+   check('gelu tanh', function(a) return F.gelu(a, 'tanh'):cmul(a):sum() end, { t })
+end
+
+function tests.functionalSoftmax()
+   local t = torch.randn(3, 5)
+   local s = F.softmax(V(t))
+   tester:eq(s.data:sum(2), torch.ones(3, 1), 'softmax rows add up to 1', 1e-12)
+   local e = torch.exp(t)
+   tester:eq(s.data, torch.cdiv(e, e:sum(2):expand(3, 5)), 'softmax value', 1e-12)
+   tester:eq(F.softmax(t, 1).data:sum(1), torch.ones(1, 5), 'softmax along dimension 1', 1e-12)
+   tester:eq(F.softmax(t, -2).data, F.softmax(t, 1).data, 'negative dimension', 1e-12)
+   tester:eq(F.logSoftmax(t).data, torch.log(s.data), 'logSoftmax value', 1e-12)
+   -- large values do not overflow
+   local big = torch.Tensor{ { 1000, 1001, 999 } }
+   tester:eq(F.softmax(big).data, F.softmax(big - 1000).data, 'softmax of large values', 1e-12)
+   tester:assert(F.logSoftmax(big).data:max() < 0 and F.logSoftmax(big).data:min() > -5, 'logSoftmax of large values')
+   -- a masked position gets probability 0
+   local masked = F.softmax(V(t):maskedFill(torch.ByteTensor{ { 0, 0, 0, 1, 1 } }, -math.huge))
+   tester:eq(masked.data:narrow(2, 4, 2), torch.zeros(3, 2), 'masked positions')
+   tester:eq(masked.data:sum(2), torch.ones(3, 1), 'masked rows add up to 1', 1e-12)
+
+   local w = torch.randn(3, 5)
+   check('softmax', function(a) return F.softmax(a):cmul(V(w, false)):sum() end, { t })
+   check('softmax dim 1', function(a) return F.softmax(a, 1):cmul(V(w, false)):sum() end, { t })
+   check('logSoftmax', function(a) return F.logSoftmax(a):cmul(V(w, false)):sum() end, { t })
+   check('softmax 3 dimensions', function(a) return F.softmax(a, 2):pow(2):sum() end, { torch.randn(2, 3, 4) })
+   check('softmax after mask', function(a)
+      return F.softmax(a:maskedFill(torch.ByteTensor{ { 0, 0, 0, 1, 1 } }, -math.huge)):cmul(V(w, false)):sum()
+   end, { t })
+end
+
+function tests.functionalLosses()
+   local logits = torch.randn(4, 5)
+   local targets = torch.LongTensor{ 2, 5, 1, 2 }
+   local loss = F.crossEntropy(V(logits), targets)
+   -- by hand
+   local logp = torch.log(F.softmax(logits).data)
+   local expected = -(logp[1][2] + logp[2][5] + logp[3][1] + logp[4][2]) / 4
+   tester:eq(loss:item(), expected, 'crossEntropy value', 1e-12)
+   tester:eq(F.crossEntropy(logits, targets, { reduction = 'sum' }):item(), expected * 4, 'sum', 1e-12)
+   tester:eq(F.crossEntropy(logits, targets, { reduction = 'none' }):size():totable(), { 4 }, 'none: size')
+   tester:eq(F.crossEntropy(logits, ad.variable(targets)):item(), expected, 'targets as a Variable', 1e-12)
+   tester:eq(F.crossEntropy(logits, targets:double()):item(), expected, 'targets as a DoubleTensor', 1e-12)
+   tester:eq(F.nllLoss(V(logp), targets):item(), expected, 'nllLoss', 1e-12)
+   -- against the nn package
+   local ok = pcall(require, 'nn')
+   if ok then
+      local c = _G.nn.CrossEntropyCriterion()
+      tester:eq(loss:item(), c:forward(logits, targets), 'the same as nn.CrossEntropyCriterion', 1e-12)
+      local x = V(logits:clone())
+      F.crossEntropy(x, targets):backward()
+      tester:eq(x.grad, c:backward(logits, targets), 'gradient as nn.CrossEntropyCriterion', 1e-12)
+      tester:eq(F.mseLoss(logits, logits * 0.5):item(), _G.nn.MSECriterion():forward(logits, logits * 0.5), 'the same as nn.MSECriterion', 1e-12)
+   end
+   -- batch and time: logits B x T x C, targets B x T
+   local l3, t3 = torch.randn(2, 3, 5), torch.LongTensor{ { 1, 2, 3 }, { 5, 5, 4 } }
+   tester:eq(F.crossEntropy(l3, t3):item(), F.crossEntropy(l3:view(6, 5), t3:view(6)):item(), 'three dimensions', 1e-12)
+   tester:eq(F.crossEntropy(l3, t3, { reduction = 'none' }):size():totable(), { 2, 3 }, 'three dimensions, none: size')
+   -- errors
+   tester:assertErrorPattern(function() F.crossEntropy(logits, torch.LongTensor{ 1, 2, 6, 1 }) end, 'class numbers from 1 to 5', 'a target that is too large')
+   tester:assertErrorPattern(function() F.crossEntropy(logits, torch.LongTensor{ 0, 2, 3, 1 }) end, 'class numbers from 1 to 5', 'a target of 0')
+   tester:assertErrorPattern(function() F.crossEntropy(logits, torch.LongTensor{ 1, 2 }) end, 'targets for', 'too few targets')
+   tester:assertErrorPattern(function() F.mseLoss(logits, logits, { reduction = 'x' }) end, 'reduction', 'unknown reduction')
+
+   check('crossEntropy', function(a) return F.crossEntropy(a, targets) end, { logits })
+   check('crossEntropy sum', function(a) return F.crossEntropy(a, targets, { reduction = 'sum' }) end, { logits })
+   check('crossEntropy none', function(a) return F.crossEntropy(a, targets, { reduction = 'none' }):pow(2):sum() end, { logits })
+   check('crossEntropy 3 dimensions', function(a) return F.crossEntropy(a, t3) end, { l3 })
+   check('mseLoss', function(a, b) return F.mseLoss(a, b) end, { logits, torch.randn(4, 5) })
+end
+
+function tests.functionalLayers()
+   local w, b = torch.randn(3, 4), torch.randn(3)
+   local x1, x2, x3 = torch.randn(4), torch.randn(5, 4), torch.randn(2, 5, 4)
+   tester:eq(F.linear(x1, w, b).data, w * x1 + b, 'linear, a vector', 1e-12)
+   tester:eq(F.linear(x2, w, b).data, x2 * w:t() + b:view(1, 3):expand(5, 3), 'linear, a batch', 1e-12)
+   tester:eq(F.linear(x3, w, b).data[2], F.linear(x3[2], w, b).data, 'linear, three dimensions', 1e-12)
+   tester:eq(F.linear(x3, w):size():totable(), { 2, 5, 3 }, 'linear without bias: size')
+   check('linear vector', function(a, ww, bb) return F.linear(a, ww, bb):pow(2):sum() end, { x1, w, b })
+   check('linear batch', function(a, ww, bb) return F.linear(a, ww, bb):pow(2):sum() end, { x2, w, b })
+   check('linear 3 dimensions', function(a, ww, bb) return F.linear(a, ww, bb):pow(2):sum() end, { x3, w, b })
+   check('linear no bias', function(a, ww) return F.linear(a, ww):pow(2):sum() end, { x3, w })
+
+   local table_ = torch.randn(6, 3)
+   local idx = torch.LongTensor{ { 1, 6, 2 }, { 2, 2, 5 } }
+   local e = F.embedding(table_, idx)
+   tester:eq(e:size():totable(), { 2, 3, 3 }, 'embedding size')
+   tester:eq(e.data[2][3], table_[5], 'embedding value')
+   tester:eq(F.embedding(table_, 4).data, table_:narrow(1, 4, 1), 'embedding of one number')
+   check('embedding with repeated rows', function(a) return F.embedding(a, idx):pow(2):cmul(V(torch.randn(2, 3, 3), false)):sum() end, { table_ })
+
+   local t = torch.randn(2, 3, 6)
+   local n = F.layerNorm(t, nil, nil, 1e-12).data
+   tester:eq(n:mean(3), torch.zeros(2, 3, 1), 'layerNorm mean', 1e-10)
+   tester:eq(torch.cmul(n, n):mean(3), torch.ones(2, 3, 1), 'layerNorm variance', 1e-8)
+   check('layerNorm', function(a, g, bb) return F.layerNorm(a, g, bb):cmul(V(torch.randn(2, 3, 6), false)):sum() end, { t, torch.randn(6), torch.randn(6) })
+   check('layerNorm without weight', function(a) return F.layerNorm(a):cmul(V(torch.randn(2, 3, 6), false)):sum() end, { t })
+
+   -- dropout
+   local ones = torch.ones(200, 50)
+   tester:assert(F.dropout(V(ones), 0.3, false).data == ones, 'no dropout outside training')
+   tester:assert(F.dropout(V(ones), 0, true).data == ones, 'no dropout with probability 0')
+   local d = F.dropout(ones, 0.3).data
+   local zeros = d:eq(0):sum() / d:nElement()
+   tester:assert(zeros > 0.27 and zeros < 0.33, 'the share of zeros is about 0.3: ' .. zeros)
+   tester:eq(d:max(), 1 / 0.7, 'the others are divided by 1 - p', 1e-12)
+   tester:assert(math.abs(d:mean() - 1) < 0.03, 'the mean stays about 1')
+   tester:assertErrorPattern(function() F.dropout(ones, 1) end, 'probability', 'probability 1')
+   check('dropout', function(a) return F.dropout(a, 0.4):pow(2):sum() end, { torch.randn(4, 5) })
+end
+
+----------------------------------------------------------------------
+-- modules
+----------------------------------------------------------------------
+
+-- a small network used by several tests
+local Net, NetParent = ad.class('Net', nn.Module)
+function Net:__init(nIn, nHidden, nOut)
+   NetParent.__init(self)
+   self.hidden = nn.Linear(nIn, nHidden)
+   self.norm = nn.LayerNorm(nHidden)
+   self.drop = nn.Dropout(0.5)
+   self.out = nn.Linear(nHidden, nOut, { bias = false })
+   self.scale = nn.parameter(torch.Tensor{ 1.5 })
+   self.constant = ad.variable(torch.ones(nOut))    -- not a parameter
+   self.note = 'a field that is neither'
+end
+function Net:forward(x)
+   local h = self.drop(self.norm(self.hidden(x)):tanh())
+   return self.out(h) * self.scale:sum() + self.constant
+end
+
+function tests.classes()
+   local A, noParent = ad.class('A')
+   tester:assert(noParent == nil, 'no parent')
+   function A:__init(x) self.x = x end
+   function A:get() return self.x end
+   function A:name() return 'A' end
+   local B, parent = ad.class('B', A)
+   tester:assert(parent == A, 'the parent is returned')
+   function B:__init(x, y) parent.__init(self, x) self.y = y end
+   function B:name() return 'B after ' .. parent.name(self) end
+   local a, b = A(1), B(2, 3)
+   tester:eq(a:get(), 1, 'object of the class')
+   tester:eq(b:get(), 2, 'inherited method')
+   tester:eq(b.y, 3, 'own field')
+   tester:eq(b:name(), 'B after A', 'overridden method that calls the parent')
+   tester:eq(b.__name, 'B', 'class name')
+   tester:assert(getmetatable(b) == B and getmetatable(a) == A, 'metatables')
+end
+
+function tests.moduleParameters()
+   local net = Net(4, 8, 3)
+   local byName, names = net:namedParameters()
+   tester:eq(names, { 'hidden.bias', 'hidden.weight', 'norm.bias', 'norm.weight', 'out.weight', 'scale' }, 'names in order')
+   tester:assert(byName['hidden.weight'] == net.hidden.weight, 'by name')
+   local params = net:parameters()
+   tester:eq(#params, 6, 'number of parameters')
+   tester:assert(params[2] == net.hidden.weight and params[6] == net.scale, 'the list follows the names')
+   tester:eq(net:numParameters(), 8 + 32 + 8 + 8 + 24 + 1, 'numParameters')
+   tester:eq(#net:children(), 4, 'children')
+   tester:eq(#net:modules(), 5, 'modules')
+   tester:assert(net.out.bias == nil, 'Linear without bias')
+   tester:eq(net.hidden.weight:size():totable(), { 8, 4 }, 'the weight of Linear is nOut x nIn')
+   local s = tostring(net)
+   tester:assert(s:find('Net') and s:find('hidden: Linear%(4 %-> 8%)') and s:find('no bias') ~= nil, 'tostring: ' .. s)
+
+   -- calling the model is forward
+   net:eval()
+   local x = torch.randn(5, 4)
+   tester:eq(net(x).data, net:forward(x).data, 'call is forward', 1e-12)
+   tester:eq(net(x):size():totable(), { 5, 3 }, 'output size')
+
+   -- train and eval reach the children
+   tester:assert(net.training == false and net.drop.training == false, 'eval')
+   net:train()
+   tester:assert(net.training == true and net.drop.training == true, 'train')
+   local a, b = net(x).data, net(x).data
+   tester:assert((a - b):abs():max() > 0, 'dropout is active in training')
+   net:eval()
+   tester:eq(net(x).data, net(x).data, 'and not in evaluation')
+
+   -- gradients and zeroGrad
+   net(x):pow(2):sum():backward()
+   for i, p in ipairs(params) do
+      tester:assert(p.grad ~= nil and p.grad:abs():sum() > 0, 'parameter ' .. names[i] .. ' has a gradient')
+   end
+   tester:assert(net.constant.grad == nil, 'the constant has none')
+   net:zeroGrad()
+   for i, p in ipairs(params) do
+      tester:eq(p.grad:abs():sum(), 0, 'zeroGrad: ' .. names[i])
+   end
+
+   -- all parameters against numerical gradients
+   local ok, err = ad.gradcheck(function() return net(x):pow(2):sum() end, net:parameters())
+   tester:assert(ok, 'gradients of the parameters of the model: ' .. err)
+
+   tester:assertErrorPattern(function() return nn.Module()(x) end, 'no forward', 'a module without forward')
+end
+
+function tests.moduleTiedWeights()
+   -- the same Variable in two places is one parameter
+   local M, parent = ad.class('Tied', nn.Module)
+   function M:__init()
+      parent.__init(self)
+      self.embed = nn.Embedding(7, 4)
+      self.head = nn.Linear(4, 7, { bias = false })
+      self.head.weight = self.embed.weight
+   end
+   function M:forward(idx)
+      return self.head(self.embed(idx))
+   end
+   local m = M()
+   local byName, names = m:namedParameters()
+   tester:eq(names, { 'embed.weight' }, 'one parameter, under the first name')
+   tester:eq(#m:parameters(), 1, 'one in the list')
+   local idx = torch.LongTensor{ 1, 3, 3, 7 }
+   local ok, err = ad.gradcheck(function() return m(idx):pow(2):sum() end, m:parameters())
+   tester:assert(ok, 'gradient through both uses: ' .. err)
+end
+
+function tests.moduleContainers()
+   local seq = nn.Sequential(nn.Linear(4, 6), nn.Tanh(), nn.Linear(6, 2), nn.Sigmoid())
+   tester:eq(#seq, 4, 'length')
+   tester:assert(seq[1].__name == 'Linear' and seq[2].__name == 'Tanh', 'indexing')
+   local _, names = seq:namedParameters()
+   tester:eq(names, { '1.bias', '1.weight', '3.bias', '3.weight' }, 'names')
+   local x = torch.randn(3, 4)
+   local y = seq(x)
+   tester:eq(y.data, torch.sigmoid(F.linear(torch.tanh(F.linear(x, seq[1].weight, seq[1].bias).data), seq[3].weight, seq[3].bias).data), 'forward', 1e-12)
+   seq:add(nn.ReLU()):add(nn.GELU())
+   tester:eq(#seq, 6, 'add')
+   tester:eq(seq(x):size():totable(), { 3, 2 }, 'forward after add')
+   tester:assertErrorPattern(function() seq:add(5) end, 'module is expected', 'add of something else')
+
+   local list = nn.ModuleList{ nn.Linear(2, 2), nn.Linear(2, 2) }
+   tester:eq(#list, 2, 'ModuleList from a table')
+   tester:eq(#list:parameters(), 4, 'its parameters')
+   local n = 0
+   for i, m in ipairs(list) do n = n + i end
+   tester:eq(n, 3, 'ipairs over a ModuleList')
+   tester:eq(#nn.ModuleList():parameters(), 0, 'an empty list')
+
+   -- more than nine modules keep their order
+   local long = nn.Sequential()
+   for i = 1, 12 do long:add(nn.Linear(1, i)) end
+   local p = long:parameters()
+   tester:eq(p[23].data:size(1), 12, 'the bias of module 12 comes after that of module 11')
+   tester:eq(p[3].data:size(1), 2, 'and module 2 after module 1')
+end
+
+function tests.moduleStateDict()
+   local a, b = Net(4, 8, 3), Net(4, 8, 3)
+   a:eval() b:eval()
+   local x = torch.randn(5, 4)
+   tester:assert((a(x).data - b(x).data):abs():max() > 1e-6, 'two models differ')
+   local state = a:stateDict()
+   tester:assert(state['hidden.weight'] == a.hidden.weight.data, 'the tensors of the model')
+   -- through a file
+   local file = os.tmpname()
+   torch.save(file, state)
+   local loaded = torch.load(file)
+   os.remove(file)
+   b:loadStateDict(loaded)
+   tester:eq(b(x).data, a(x).data, 'the same output after loading', 1e-12)
+   tester:assert(b.hidden.weight.data ~= a.hidden.weight.data, 'the tensors are copies')
+   -- errors
+   loaded['extra'] = torch.zeros(1)
+   tester:assertErrorPattern(function() b:loadStateDict(loaded) end, 'not in the model: extra', 'a name too many')
+   b:loadStateDict(loaded, false)
+   loaded['extra'] = nil
+   loaded['scale'] = nil
+   tester:assertErrorPattern(function() b:loadStateDict(loaded) end, 'missing: scale', 'a missing name')
+   b:loadStateDict(loaded, false)
+   loaded['out.weight'] = torch.zeros(2, 2)
+   tester:assertErrorPattern(function() b:loadStateDict(loaded, false) end, 'wrong size: out.weight', 'a wrong size')
+end
+
+function tests.moduleType()
+   local net = Net(4, 8, 3)
+   net:eval()
+   local x = torch.randn(5, 4)
+   local y = net(x).data
+   net(x):sum():backward()
+   tester:eq(net:type(), 'torch.DoubleTensor', 'type')
+   net:float()
+   tester:eq(net:type(), 'torch.FloatTensor', 'type after float')
+   tester:eq(torch.type(net.out.weight.data), 'torch.FloatTensor', 'a parameter')
+   tester:eq(torch.type(net.out.weight.grad), 'torch.FloatTensor', 'its gradient')
+   tester:eq(torch.type(net.constant.data), 'torch.FloatTensor', 'a Variable that is not a parameter')
+   local yf = net(x:float())
+   tester:eq(torch.type(yf.data), 'torch.FloatTensor', 'float output')
+   tester:eq(yf.data:double(), y, 'the same values', 1e-5)
+   net:zeroGrad()
+   yf:sum():backward()
+   tester:eq(torch.type(net.hidden.weight.grad), 'torch.FloatTensor', 'float gradient')
+   net:double()
+   tester:eq(net(x).data, y, 'back to double', 1e-5)
+end
+
+function tests.layers()
+   local x = torch.randn(2, 5, 4)
+   local lin = nn.Linear(4, 3)
+   tester:assert(lin.weight.data:abs():max() <= 0.5, 'Linear: initial weights within 1/sqrt(nIn)')
+   local ok, err = ad.gradcheck(function() return lin(x):pow(2):sum() end, lin:parameters())
+   tester:assert(ok, 'Linear: ' .. err)
+
+   local emb = nn.Embedding(10, 4)
+   local idx = torch.LongTensor{ { 1, 10, 3 }, { 3, 3, 2 } }
+   tester:eq(emb(idx):size():totable(), { 2, 3, 4 }, 'Embedding size')
+   ok, err = ad.gradcheck(function() return emb(idx):pow(2):sum() end, emb:parameters())
+   tester:assert(ok, 'Embedding: ' .. err)
+
+   local ln = nn.LayerNorm(4)
+   tester:eq(ln.weight.data, torch.ones(4), 'LayerNorm weight starts at 1')
+   tester:eq(ln.bias.data, torch.zeros(4), 'LayerNorm bias starts at 0')
+   ln.weight.data:uniform(0.5, 1.5)
+   ln.bias.data:normal()
+   local w = torch.randn(2, 5, 4)
+   ok, err = ad.gradcheck(function() return ln(x):cmul(w):sum() end, ln:parameters())
+   tester:assert(ok, 'LayerNorm: ' .. err)
+   tester:eq(#nn.LayerNorm(4, { bias = false }):parameters(), 1, 'LayerNorm without bias')
+
+   local drop = nn.Dropout(0.25)
+   tester:eq(drop.p, 0.25, 'Dropout probability')
+   drop:eval()
+   tester:assert(drop(x).data == x, 'Dropout in evaluation returns its input')
+
+   for _, name in ipairs{ 'ReLU', 'GELU', 'Tanh', 'Sigmoid' } do
+      local m = nn[name]()
+      tester:eq(m(x):size():totable(), { 2, 5, 4 }, name .. ' size')
+      tester:eq(#m:parameters(), 0, name .. ' has no parameters')
+   end
+   tester:eq(nn.GELU('tanh')(x).data, F.gelu(x, 'tanh').data, 'GELU with the tanh approximation')
+end
+
+function tests.clipGradNorm()
+   local a, b = V(torch.Tensor{ 3, 0 }), V(torch.Tensor{ 0, 4 })
+   local s = a:sum() + b:sum()
+   s:backward()
+   a.grad:copy(torch.Tensor{ 3, 0 })
+   b.grad:copy(torch.Tensor{ 0, 4 })
+   tester:eq(nn.clipGradNorm({ a, b }, 10), 5, 'the norm is returned', 1e-12)
+   tester:eq(a.grad, torch.Tensor{ 3, 0 }, 'below the limit nothing changes')
+   tester:eq(nn.clipGradNorm({ a, b }, 1), 5, 'the norm before scaling', 1e-12)
+   tester:eq(math.sqrt(a.grad:norm() ^ 2 + b.grad:norm() ^ 2), 1, 'scaled to the limit', 1e-5)
+   tester:eq(nn.clipGradNorm({ a, V(torch.zeros(2)) }, 1), 0.6, 'a parameter without gradient is skipped', 1e-5)
+end
+
+----------------------------------------------------------------------
+-- nn.wrap: modules of the Torch7 package nn
+----------------------------------------------------------------------
+
+function tests.wrap()
+   local ok = pcall(require, 'nn')
+   if not ok then
+      print('the nn package is not installed: nn.wrap not tested')
+      return
+   end
+   local tnn = _G.nn
+   local lin = tnn.Linear(4, 3)
+   local w = nn.wrap(lin)
+   local _, names = w:namedParameters()
+   tester:eq(names, { 'bias', 'weight' }, 'parameters by name')
+   tester:assert(w.weight.data == lin.weight and w.bias.data == lin.bias, 'they share the tensors of the nn module')
+   local x = torch.randn(5, 4)
+   tester:eq(w(x).data, lin:forward(x), 'forward', 1e-12)
+   tester:assert(w(x).requiresGrad, 'the result is tracked although the input is plain')
+   local err
+   ok, err = ad.gradcheck(function() return w(x):pow(2):sum() end, w:parameters())
+   tester:assert(ok, 'parameters of a wrapped Linear: ' .. err)
+   check('input of a wrapped Linear', function(a) return w(a):pow(2):sum() end, { x })
+
+   -- a whole network of nn, with autodiff operations before and after
+   local conv = nn.wrap(tnn.Sequential()
+      :add(tnn.SpatialConvolution(2, 3, 3, 3))
+      :add(tnn.Tanh())
+      :add(tnn.SpatialMaxPooling(2, 2)))
+   local head = nn.Linear(3 * 2 * 2, 2)
+   local img = torch.randn(4, 2, 6, 6)
+   local function model(input)
+      local h = conv(input * 2)
+      return head(h:view(4, 12)):pow(2):sum()
+   end
+   local params = conv:parameters()
+   tester:eq(#params, 2, 'parameters of the wrapped network')
+   for _, p in ipairs(head:parameters()) do params[#params + 1] = p end
+   ok, err = ad.gradcheck(function() return model(img) end, params)
+   tester:assert(ok, 'parameters through a wrapped convolution: ' .. err)
+   check('input through a wrapped convolution', function(a) return model(a) end, { img })
+
+   -- the same wrapped module used twice in one computation
+   local t = nn.wrap(tnn.Sequential():add(tnn.Linear(4, 4)):add(tnn.Tanh()))
+   ok, err = ad.gradcheck(function() return t(t(x)):pow(2):sum() + t(x):sum() end, t:parameters())
+   tester:assert(ok, 'a wrapped module used three times: ' .. err)
+   check('input of a module used twice', function(a) return t(t(a)):pow(2):sum() end, { x })
+
+   -- a module without parameters, training mode, type
+   local d = nn.wrap(tnn.Dropout(0.5))
+   tester:eq(#d:parameters(), 0, 'no parameters')
+   d:eval()
+   tester:eq(d(x).data, x, 'eval reaches the nn module')
+   tester:assert(d.module.train == false, 'the nn module is in evaluation mode')
+   d:train()
+   tester:assert(d.module.train == true, 'and back in training mode')
+   w:float()
+   tester:eq(torch.type(lin.weight), 'torch.FloatTensor', 'type reaches the nn module')
+   tester:assert(w.weight.data == lin.weight, 'the tensors are shared after the conversion')
+   tester:eq(torch.type(w(x:float()).data), 'torch.FloatTensor', 'float forward')
+   tester:assertErrorPattern(function() nn.wrap(5) end, 'module of the nn package', 'wrap of something else')
+   tester:assert(tostring(w):find('nn.Linear') ~= nil, 'tostring names the nn module')
+end
+
+----------------------------------------------------------------------
+-- optimizers
+----------------------------------------------------------------------
+local optim = ad.optim
+
+-- runs `steps` steps on f(p) = sum((p - target)^2 * weight) and returns the parameter
+local function descend(make, steps)
+   local p = V(torch.Tensor{ 1, -2, 3, 0.5 })
+   local target = torch.Tensor{ 0.5, 0.5, -1, 2 }
+   local weight = torch.Tensor{ 1, 2, 0.5, 3 }
+   local o = make({ p })
+   for _ = 1, steps do
+      o:zeroGrad()
+      local d = p - target
+      d:cmul(d):cmul(weight):sum():backward()
+      o:step()
+   end
+   return p.data, target, weight
+end
+
+-- the same with numbers, written out from the formulas
+local function reference(kind, opt, steps)
+   local x = { 1, -2, 3, 0.5 }
+   local target = { 0.5, 0.5, -1, 2 }
+   local weight = { 1, 2, 0.5, 3 }
+   local m, v, buf = { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, {}
+   for t = 1, steps do
+      for i = 1, 4 do
+         local g = 2 * (x[i] - target[i]) * weight[i]
+         if kind == 'sgd' then
+            g = g + (opt.weightDecay or 0) * x[i]
+            if (opt.momentum or 0) ~= 0 then
+               if buf[i] == nil then buf[i] = g else buf[i] = opt.momentum * buf[i] + (1 - (opt.dampening or 0)) * g end
+               if opt.nesterov then g = g + opt.momentum * buf[i] else g = buf[i] end
+            end
+            x[i] = x[i] - opt.lr * g
+         else
+            local b1, b2 = opt.betas[1], opt.betas[2]
+            if kind == 'adamw' then
+               x[i] = x[i] * (1 - opt.lr * opt.weightDecay)
+            else
+               g = g + opt.weightDecay * x[i]
+            end
+            m[i] = b1 * m[i] + (1 - b1) * g
+            v[i] = b2 * v[i] + (1 - b2) * g * g
+            local mhat, vhat = m[i] / (1 - b1 ^ t), v[i] / (1 - b2 ^ t)
+            x[i] = x[i] - opt.lr * mhat / (math.sqrt(vhat) + opt.eps)
+         end
+      end
+   end
+   return torch.Tensor(x)
+end
+
+function tests.optimSGD()
+   for name, opt in pairs{
+      plain = { lr = 0.05 },
+      momentum = { lr = 0.05, momentum = 0.9 },
+      dampening = { lr = 0.05, momentum = 0.9, dampening = 0.3 },
+      nesterov = { lr = 0.05, momentum = 0.8, nesterov = true },
+      decay = { lr = 0.05, momentum = 0.5, weightDecay = 0.1 },
+   } do
+      local got = descend(function(p) return optim.SGD(p, opt) end, 7)
+      tester:eq(got, reference('sgd', opt, 7), 'SGD ' .. name, 1e-10)
+   end
+   -- it gets there
+   local x, target = descend(function(p) return optim.SGD(p, { lr = 0.05, momentum = 0.5 }) end, 300)
+   tester:eq(x, target, 'SGD reaches the minimum', 1e-6)
+   tester:assertErrorPattern(function() optim.SGD({ V(torch.zeros(1)) }, { lr = 0.1, nesterov = true }) end, 'nesterov', 'nesterov without momentum')
+end
+
+function tests.optimAdam()
+   local opt = { lr = 0.1, betas = { 0.9, 0.999 }, eps = 1e-8, weightDecay = 0 }
+   tester:eq(descend(function(p) return optim.Adam(p, { lr = 0.1 }) end, 9), reference('adam', opt, 9), 'Adam with defaults', 1e-10)
+   opt = { lr = 0.05, betas = { 0.8, 0.95 }, eps = 1e-6, weightDecay = 0.2 }
+   tester:eq(descend(function(p) return optim.Adam(p, opt) end, 9), reference('adam', opt, 9), 'Adam with options and weight decay', 1e-10)
+   tester:eq(descend(function(p) return optim.AdamW(p, opt) end, 9), reference('adamw', opt, 9), 'AdamW', 1e-10)
+   local defaults = { lr = 0.001, betas = { 0.9, 0.999 }, eps = 1e-8, weightDecay = 0.01 }
+   tester:eq(descend(function(p) return optim.AdamW(p) end, 5), reference('adamw', defaults, 5), 'AdamW with defaults', 1e-12)
+   tester:assert((reference('adam', opt, 9) - reference('adamw', opt, 9)):abs():max() > 1e-4, 'Adam and AdamW differ with weight decay')
+   local x, target = descend(function(p) return optim.Adam(p, { lr = 0.05 }) end, 1500)
+   tester:eq(x, target, 'Adam reaches the minimum', 1e-4)
+
+   -- against the optim package: its adam has the same formula up to where eps is added
+   local ok = pcall(require, 'optim')
+   if ok then
+      local xs = torch.Tensor{ 1, -2, 3, 0.5 }
+      local target2, weight = torch.Tensor{ 0.5, 0.5, -1, 2 }, torch.Tensor{ 1, 2, 0.5, 3 }
+      local config = { learningRate = 0.1 }
+      for _ = 1, 9 do
+         _G.optim.adam(function(p)
+            local d = p - target2
+            return torch.cmul(d, d):cmul(weight):sum(), torch.cmul(d, weight):mul(2)
+         end, xs, config)
+      end
+      tester:eq(descend(function(p) return optim.Adam(p, { lr = 0.1 }) end, 9), xs, 'the same as optim.adam', 1e-6)
+   end
+end
+
+function tests.optimGroupsAndOptions()
+   local a, b, c = V(torch.ones(2)), V(torch.ones(2)), V(torch.ones(2))
+   local o = optim.SGD({ { params = { a }, lr = 0.5 }, { params = { b, c }, weightDecay = 1 } }, { lr = 0.1 })
+   tester:eq(o.groups[1].lr, 0.5, 'the option of the group')
+   tester:eq(o.groups[2].lr, 0.1, 'the common option')
+   tester:eq(o.groups[1].weightDecay, 0, 'the default');
+   (a:sum() + b:sum()):backward()            -- c gets no gradient
+   o:step()
+   tester:eq(a.data, torch.Tensor{ 0.5, 0.5 }, 'group 1', 1e-12)
+   tester:eq(b.data, torch.Tensor{ 0.8, 0.8 }, 'group 2, with weight decay', 1e-12)
+   tester:eq(c.data, torch.ones(2), 'a parameter without gradient is left alone')
+   o:zeroGrad()
+   tester:eq(a.grad, torch.zeros(2), 'zeroGrad')
+   o:setLr(0.01)
+   tester:eq({ o.groups[1].lr, o.groups[2].lr }, { 0.01, 0.01 }, 'setLr')
+   tester:eq(o.steps, 1, 'steps are counted')
+
+   tester:assertErrorPattern(function() optim.SGD({ a }, { learningRate = 0.1 }) end, "unknown option 'learningRate'", 'an unknown option')
+   tester:assertErrorPattern(function() optim.Adam({ { params = { a }, momentum = 1 } }) end, "unknown option 'momentum' in group 1", 'an unknown option in a group')
+   tester:assertErrorPattern(function() optim.Adam({ { params = { a } }, { params = { a } } }) end, 'more than one group', 'a parameter twice')
+   tester:assertErrorPattern(function() optim.Adam(a) end, 'list of parameters', 'a Variable in place of a list')
+   tester:assertErrorPattern(function() optim.Adam({}) end, 'list of parameters', 'an empty list')
+   tester:assertErrorPattern(function() optim.Adam({ a, 5 }) end, 'not a Variable', 'something else in the list')
+end
+
+-- Everything together: a classifier trained with each optimizer
+function tests.trainClassifier()
+   torch.manualSeed(11)
+   local n, nIn, nClasses = 120, 6, 3
+   local x = torch.randn(n, nIn)
+   local teacher = torch.randn(nClasses, nIn)
+   local _, labels = (x * teacher:t()):max(2)
+   labels = labels:view(n)
+   for _, name in ipairs{ 'SGD', 'Adam', 'AdamW' } do
+      local model = nn.Sequential(nn.Linear(nIn, 16), nn.GELU(), nn.LayerNorm(16), nn.Dropout(0.1), nn.Linear(16, nClasses))
+      local o = optim[name](model:parameters(), { lr = name == 'SGD' and 0.1 or 0.01 })
+      model:train()
+      local first, last
+      for _ = 1, 150 do
+         local loss = F.crossEntropy(model(x), labels)
+         o:zeroGrad()
+         loss:backward()
+         nn.clipGradNorm(model:parameters(), 5)
+         o:step()
+         first = first or loss:item()
+         last = loss:item()
+      end
+      model:eval()
+      local _, predicted = ad.noGrad(function() return model(x):max(2) end)
+      local accuracy = predicted.data:view(n):eq(labels):sum() / n
+      tester:assert(last < first * 0.5, string.format('%s: the loss went from %g to %g', name, first, last))
+      tester:assert(accuracy > 0.85, string.format('%s: accuracy %g', name, accuracy))
+   end
+end
+
 -- The numerical check itself: it must reject a rule that is slightly wrong.
 function tests.gradcheckDetectsWrongRule()
    local Variable = ad.Variable
