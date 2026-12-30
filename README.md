@@ -6,11 +6,16 @@ remember how they were computed, and `backward()`.
 It is part of the [Suravi](https://github.com/dibyendumajumdar/Suravi) distribution and runs
 on Lua 5.5 and on Ravi. It needs only the `torch` package.
 
-**Status: work in progress.** It has the `Variable` class with gradient rules for 77
-Torch functions, broadcasting and `backward()`; modules and layers (`ad.nn`), functions
-(`ad.functional`) and optimizers (`ad.optim`). Still to come: an example and its place in the
-Suravi build. The design and the plan are in
-[autodiff-design.md](https://github.com/dibyendumajumdar/Suravi/blob/master/Documentation/autodiff-design.md).
+It has the `Variable` class with gradient rules for 77 Torch functions, broadcasting and
+`backward()`; modules and layers (`ad.nn`), functions (`ad.functional`) and optimizers
+(`ad.optim`). It is new and has been used for small models only.
+
+* A worked example, a small GPT that learns to write text character by character, is in
+  [ravi-torch7-demos/char-gpt](https://github.com/dibyendumajumdar/ravi-torch7-demos/tree/ravi-distro/char-gpt).
+* The same documentation with a table for readers who know PyTorch is in Suravi:
+  [t7autodiff.md](https://github.com/dibyendumajumdar/Suravi/blob/master/Documentation/t7autodiff.md).
+* How it is built inside, and why, is in the
+  [design note](https://github.com/dibyendumajumdar/Suravi/blob/master/Documentation/autodiff-design.md).
 
 ## Example
 
